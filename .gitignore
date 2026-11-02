@@ -1,0 +1,30 @@
+# Design notes produced by the superpowers workflow. Not part of the tool.
+docs/superpowers/
+
+# Go build output
+/imap-chaos
+*.exe
+*.test
+*.out
+
+# Coverage and CPU profiles
+*.coverprofile
+coverage.out
+coverage.html
+*.prof
+cpu.out
+mem.out
+
+# Go workspace files, which are local to one machine
+go.work
+go.work.sum
+
+# Vendor directory, if a dependency is ever vendored by hand
+vendor/
+
+# Editor and OS junk
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
