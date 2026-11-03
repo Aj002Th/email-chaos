@@ -1,0 +1,39 @@
+{
+  "listen_addr": "0.0.0.0:1143",
+  "auth_password": "",
+  "global": {
+    "pre_auth_connect": { "reject_rate": 0 },
+    "connect": { "reject_rate": 0 },
+    "network": {
+      "reset_rate": 0,
+      "close_rate": 0,
+      "read_hang_min_ms": 0,
+      "read_hang_max_ms": 0,
+      "write_hang_min_ms": 0,
+      "write_hang_max_ms": 0
+    },
+    "command": {
+      "delay_min_ms": 0,
+      "delay_max_ms": 0,
+      "error_rate": 0
+    },
+    "body_transfer": {
+      "bytes_per_sec": 0,
+      "chunk_min_bytes": 1024,
+      "chunk_max_bytes": 16384
+    },
+    "new_mail": {
+      "rate": 1,
+      "mail_size_min": 2048,
+      "mail_size_max": 65536,
+      "burst_probability": 0
+    },
+    "initial_mail": {
+      "mail_size_min": 1024,
+      "mail_size_max": 40960,
+      "buckets": [
+        { "min_count": 3000, "max_count": 20000, "weight": 100 }
+      ]
+    }
+  }
+}
