@@ -28,7 +28,7 @@ func Generate(uid uint32, size int) []byte {
 		return out
 	}
 	copy(out, header)
-	filler := []byte(fmt.Sprintf("%d\n", uid))
+	filler := []byte(fmt.Sprintf("%d\r\n", uid))
 	for n := len(header); n < size; {
 		n += copy(out[n:], filler)
 	}

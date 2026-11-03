@@ -3,6 +3,7 @@ package imapchaos
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -273,6 +274,59 @@ func TestSelectAndList(t *testing.T) {
 	}
 }
 
+func TestSearchUIDKeyFilters(t *testing.T) {
+	cfg := testConfig(0)
+	cfg.Global.InitialMail.Buckets = []config.Bucket{{MinCount: 5, MaxCount: 5, Weight: 1}}
+	_, addr := startServer(t, cfg)
+	s := dialScript(t, addr)
+	s.command("LOGIN a x")
+	s.command("SELECT INBOX")
+	lines, _, done := s.command("SEARCH UID 2:3")
+	if !strings.Contains(done, " OK ") {
+		t.Fatalf("search %s", done)
+	}
+	got := ""
+	for _, line := range lines {
+		if strings.Contains(line, "SEARCH") {
+			got = line
+		}
+	}
+	if got != "* SEARCH 2 3" {
+		t.Fatalf("SEARCH UID 2:3 returned %q", got)
+	}
+}
+
+func TestAcceptReturnsWhenTheListenerCloses(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(0)
+	users := store.New(cfg.Global.InitialMail, cfg.Global.NewMail)
+	done := make(chan error, 1)
+	go func() {
+		done <- Accept(ln, NewServer(cfg, users), cfg)
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	buf := make([]byte, 64)
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	conn.Read(buf)
+
+	ln.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("accept returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("accept loop did not return after the listener closed")
+	}
+}
+
 func TestSearchFetchAndSeen(t *testing.T) {
 	cfg := testConfig(0)
 	cfg.Global.InitialMail.MailSizeMin = 600
@@ -394,14 +448,18 @@ func TestNewMailOnNextCommand(t *testing.T) {
 	s := dialScript(t, addr)
 	s.command("LOGIN a x")
 	selected, _, done := s.command("SELECT INBOX")
-	if !contains(selected, " 1 EXISTS") || !strings.Contains(done, " OK ") {
+	if !strings.Contains(done, " OK ") {
 		t.Fatalf("select %v %s", selected, done)
+	}
+	opened := existsCount(selected)
+	if opened < 1 {
+		t.Fatalf("select %v", selected)
 	}
 	box := users.Login("a")
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		records, _, _ := box.Snapshot()
-		if len(records) > 1 {
+		if len(records) > opened {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -413,13 +471,19 @@ func TestNewMailOnNextCommand(t *testing.T) {
 	if _, err := s.r.ReadByte(); err == nil {
 		t.Fatal("server pushed before the next command")
 	}
+	records, _, _ := box.Snapshot()
 	lines, _, done := s.command("NOOP")
-	if !strings.Contains(done, " OK ") || !contains(lines, " EXISTS") {
-		t.Fatalf("noop %v %s", lines, done)
+	if !strings.Contains(done, " OK ") || !contains(lines, fmt.Sprintf(" %d EXISTS", len(records))) {
+		t.Fatalf("noop %v %s, mailbox has %d", lines, done, len(records))
 	}
+}
+
+func existsCount(lines []string) int {
 	for _, line := range lines {
-		if strings.Contains(line, " EXISTS") && strings.Contains(line, " 1 EXISTS") {
-			t.Fatalf("count did not grow: %v", lines)
+		var n int
+		if _, err := fmt.Sscanf(line, "* %d EXISTS", &n); err == nil {
+			return n
 		}
 	}
+	return 0
 }

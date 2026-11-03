@@ -2,6 +2,7 @@ package imapchaos
 
 import (
 	"io"
+	"net"
 	"time"
 
 	"imap-chaos/internal/chaos"
@@ -31,13 +32,13 @@ func writeBody(dst io.Writer, body []byte, transfer config.BodyTransfer, network
 			if faults.Reset != nil {
 				faults.Reset()
 			}
-			return io.ErrClosedPipe
+			return net.ErrClosed
 		}
 		if chaos.Hit(network.CloseRate) {
 			if faults.Close != nil {
-				return faults.Close()
+				faults.Close()
 			}
-			return io.ErrClosedPipe
+			return net.ErrClosed
 		}
 		if transfer.BytesPerSec > 0 {
 			wait := time.Duration(float64(n) / float64(transfer.BytesPerSec) * float64(time.Second))

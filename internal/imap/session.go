@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/subtle"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -40,6 +41,9 @@ func Accept(ln net.Listener, server *imapserver.Server, cfg config.Config) error
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
 			return err
 		}
 		if chaos.Hit(cfg.Global.PreAuthConnect.RejectRate) {
@@ -52,7 +56,12 @@ func Accept(ln net.Listener, server *imapserver.Server, cfg config.Config) error
 				conn.Close()
 			}
 		})
-		go server.Serve(&singleListener{conn: wrapped, done: make(chan struct{})})
+		l := &singleListener{conn: wrapped, done: make(chan struct{})}
+		go func() {
+			defer l.Close()
+			defer wrapped.Close()
+			server.Serve(l)
+		}()
 	}
 }
 
@@ -211,22 +220,19 @@ func (s *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria,
 }
 
 func matchesSet(c *imap.SearchCriteria, kind imapserver.NumKind, seq, uid uint32) bool {
+	for _, set := range c.UID {
+		if !set.Contains(imap.UID(uid)) {
+			return false
+		}
+	}
+	// A UID command numbers its sequence set by UID. A plain SEARCH numbers it
+	// by sequence, even when the key is UID.
+	number := seq
 	if kind == imapserver.NumKindUID {
-		for _, set := range c.UID {
-			if !set.Contains(imap.UID(uid)) {
-				return false
-			}
-		}
-		number := uid
-		for _, set := range c.SeqNum {
-			if !set.Contains(number) {
-				return false
-			}
-		}
-		return true
+		number = uid
 	}
 	for _, set := range c.SeqNum {
-		if !set.Contains(seq) {
+		if !set.Contains(number) {
 			return false
 		}
 	}
@@ -296,7 +302,7 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 						s.conn.Write([]byte("* BYE injected\r\n"))
 						s.conn.Close()
 					}
-					return io.ErrClosedPipe
+					return net.ErrClosed
 				},
 			}
 			if err := writeBody(writer, chunk, s.cfg.Global.BodyTransfer, s.cfg.Global.Network, faults); err != nil {

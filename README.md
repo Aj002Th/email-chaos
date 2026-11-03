@@ -23,7 +23,7 @@ make build
 
 | 命令 | 结果 | 做什么 |
 |---|---|---|
-| `CAPABILITY` | 实现 | 只广告 `IMAP4rev1` |
+| `CAPABILITY` | 实现 | 广告 `IMAP4rev1`，以及下面说明里库自行加上的能力 |
 | `NOOP` | 实现 | 空操作；若有新信，在完成前附带 `* N EXISTS` |
 | `LOGOUT` | 实现 | 正常结束连接 |
 | `LOGIN` | 实现 | 校验共用密码，首次登录生成该用户的 `INBOX` |
@@ -32,27 +32,27 @@ make build
 | `SELECT` | 实现 | 只读打开 `INBOX` |
 | `EXAMINE` | 实现 | 只读打开 `INBOX` |
 | `STATUS` | 实现 | 返回 `MESSAGES`、`UIDNEXT`、`UIDVALIDITY`、`UNSEEN` |
-| `SEARCH` | 实现 | 只支持 `ALL`、UID 集合和 `UNSEEN` |
+| `SEARCH` | 实现 | 支持 `ALL`、序号范围、`UID` 范围和 `UNSEEN`。`UID` 前缀和 `SEARCH UID` 都按 UID 过滤 |
 | `FETCH` | 实现 | 返回标记、日期、大小、信封、结构和正文 |
 | `STORE` | 实现 | 只增删 `\Seen` |
 | `UID` | 实现 | 前缀，作用于 `FETCH`、`SEARCH`、`STORE` |
 | `CHECK` | 实现 | 空操作 |
 | `STARTTLS` | `NO` | 不支持 |
-| `AUTHENTICATE` | `NO` | 不支持 |
-| `ENABLE` | `NO` | 不支持 |
-| `NAMESPACE` | `NO` | 不支持 |
+| `AUTHENTICATE PLAIN` | 实现 | 库提供的 SASL。密码规则和 `LOGIN` 相同 |
+| `ENABLE` | 部分 | 库接受 `UTF8=ACCEPT` 并改用原始 UTF-8。其余能力回 `BAD`。本工具没有 UTF-8 邮箱名 |
+| `NAMESPACE` | `BAD` | 库把它当成未实现的扩展 |
 | `CREATE` | `NO` | 不支持 |
 | `DELETE` | `NO` | 不支持 |
 | `RENAME` | `NO` | 不支持 |
 | `SUBSCRIBE` | `NO` | 不支持 |
 | `UNSUBSCRIBE` | `NO` | 不支持 |
-| `APPEND` | `NO` | 不支持 |
-| `IDLE` | `NO` | 不支持 |
+| `APPEND` | `NO` | 库先收完正文，然后回 `NO`。信不会被保存 |
+| `IDLE` | 挂起 | 库一直等到客户端发送 `DONE`，然后才结束。没有推送 |
 | `CLOSE` | `NO` | 不删信，也不关闭邮箱 |
 | `UNSELECT` | 实现 | 关闭当前邮箱，不删信。再次 `SELECT` 时库会先调它 |
 | `EXPUNGE` | `NO` | 不支持 |
 | `COPY` | `NO` | 不支持 |
-| `MOVE` | `NO` | 不支持 |
+| `MOVE` | `BAD` | 库把它当成未实现的扩展 |
 | 表中没有的命令 | `BAD` | 不认识 |
 
 `NOOP`、`LOGOUT`、`CHECK` 由协议库直接完成，不经过命令级的延迟、错误、重置和关闭。这些故障作用在 `LOGIN` 之后进入会话的命令上，例如 `LIST`、`SELECT`、`FETCH`。`LOGIN` 本身会受到重置和关闭，但不受命令延迟和命令错误率影响。

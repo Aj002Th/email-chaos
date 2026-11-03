@@ -25,6 +25,11 @@ func TestGenerateStableAndSized(t *testing.T) {
 	if parsed.Header.Get("Message-ID") == "" || parsed.Header.Get("Subject") == "" {
 		t.Fatalf("headers = %v", parsed.Header)
 	}
+	for i := 0; i < len(first)-1; i++ {
+		if first[i] == '\n' && first[i-1] != '\r' {
+			t.Fatalf("bare LF at %d", i)
+		}
+	}
 }
 
 func TestGenerateExactSmallSize(t *testing.T) {
