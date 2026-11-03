@@ -23,9 +23,9 @@ import (
 
 const inbox = "INBOX"
 
-// newServer builds the IMAP server. Connections must already be wrapped by
+// NewServer builds the IMAP server. Connections must already be wrapped by
 // the accept loop so read faults apply before the library stores the conn.
-func newServer(cfg config.Config, users *store.Users) *imapserver.Server {
+func NewServer(cfg config.Config, users *store.Users) *imapserver.Server {
 	return imapserver.New(&imapserver.Options{
 		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
 			return &session{cfg: cfg, users: users, conn: conn.NetConn()}, &imapserver.GreetingData{}, nil
@@ -263,7 +263,17 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 		for _, section := range options.BodySection {
 			chunk := sliceBody(body, section)
 			writer := msg.WriteBodySection(section, int64(len(chunk)))
-			if _, err := writer.Write(chunk); err != nil {
+			faults := bodyFaults{
+				Reset: func() { resetConn(s.conn) },
+				Close: func() error {
+					if s.conn != nil {
+						s.conn.Write([]byte("* BYE injected\r\n"))
+						s.conn.Close()
+					}
+					return io.ErrClosedPipe
+				},
+			}
+			if err := writeBody(writer, chunk, s.cfg.Global.BodyTransfer, s.cfg.Global.Network, faults); err != nil {
 				writer.Close()
 				return err
 			}

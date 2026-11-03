@@ -35,7 +35,7 @@ func startServer(t *testing.T, cfg config.Config) (*store.Users, string) {
 	}
 	t.Cleanup(func() { ln.Close() })
 	users := store.New(cfg.Global.InitialMail, cfg.Global.NewMail)
-	server := newServer(cfg, users)
+	server := NewServer(cfg, users)
 	go Accept(ln, server, cfg)
 	return users, ln.Addr().String()
 }
