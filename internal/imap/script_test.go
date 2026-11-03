@@ -35,7 +35,8 @@ func startServer(t *testing.T, cfg config.Config) (*store.Users, string) {
 	}
 	t.Cleanup(func() { ln.Close() })
 	users := store.New(cfg.Global.InitialMail, cfg.Global.NewMail)
-	go Serve(ln, cfg, users)
+	server := newServer(cfg, users)
+	go Accept(ln, server, cfg)
 	return users, ln.Addr().String()
 }
 
@@ -63,40 +64,57 @@ func dialScript(t *testing.T, addr string) *script {
 
 func (s *script) readLine() string {
 	s.t.Helper()
-	s.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	line, err := s.r.ReadString('\n')
+	line, err := s.readLineErr()
 	if err != nil {
 		s.t.Fatalf("read: %v", err)
 	}
-	return strings.TrimRight(line, "\r\n")
+	return line
+}
+
+func (s *script) readLineErr() (string, error) {
+	s.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := s.r.ReadString('\n')
+	return strings.TrimRight(line, "\r\n"), err
 }
 
 // command sends one tagged command and reads until its tagged completion.
 // Literal bytes announced with {n} are read exactly.
 func (s *script) command(raw string) (lines []string, literals [][]byte, completion string) {
 	s.t.Helper()
+	lines, literals, completion, err := s.exchange(raw)
+	if err != nil {
+		s.t.Fatalf("command %s: %v", raw, err)
+	}
+	return lines, literals, completion
+}
+
+func (s *script) exchange(raw string) (lines []string, literals [][]byte, completion string, err error) {
 	s.n++
 	tag := "t" + itoa(s.n)
-	if _, err := s.conn.Write([]byte(tag + " " + raw + "\r\n")); err != nil {
-		s.t.Fatal(err)
+	if _, err = s.conn.Write([]byte(tag + " " + raw + "\r\n")); err != nil {
+		return nil, nil, "", err
 	}
 	for {
-		line := s.readLine()
+		var line string
+		line, err = s.readLineErr()
+		if err != nil {
+			return lines, literals, "", err
+		}
 		if strings.HasPrefix(line, tag+" ") {
-			return lines, literals, line
+			return lines, literals, line, nil
 		}
 		lines = append(lines, line)
 		if n := literalSize(line); n >= 0 {
 			buf := make([]byte, n)
 			s.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			if _, err := readFull(s.r, buf); err != nil {
-				s.t.Fatal(err)
+			if _, err = readFull(s.r, buf); err != nil {
+				return lines, literals, "", err
 			}
 			literals = append(literals, buf)
-			// The literal is followed by the rest of its line.
-			rest, err := s.r.ReadString('\n')
+			var rest string
+			rest, err = s.r.ReadString('\n')
 			if err != nil {
-				s.t.Fatal(err)
+				return lines, literals, "", err
 			}
 			lines = append(lines, strings.TrimRight(rest, "\r\n"))
 		}

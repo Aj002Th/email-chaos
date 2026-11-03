@@ -8,12 +8,14 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 
 	"github.com/emersion/go-message/textproto"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
 
+	"imap-chaos/internal/chaos"
 	"imap-chaos/internal/config"
 	"imap-chaos/internal/message"
 	"imap-chaos/internal/store"
@@ -21,21 +23,78 @@ import (
 
 const inbox = "INBOX"
 
-// Serve accepts connections on ln until it is closed.
-func Serve(ln net.Listener, cfg config.Config, users *store.Users) error {
-	server := imapserver.New(&imapserver.Options{
-		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
-			return &session{cfg: cfg, users: users}, &imapserver.GreetingData{}, nil
+// newServer builds the IMAP server. Connections must already be wrapped by
+// the accept loop so read faults apply before the library stores the conn.
+func newServer(cfg config.Config, users *store.Users) *imapserver.Server {
+	return imapserver.New(&imapserver.Options{
+		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			return &session{cfg: cfg, users: users, conn: conn.NetConn()}, &imapserver.GreetingData{}, nil
 		},
 		Caps:         imap.CapSet{imap.CapIMAP4rev1: struct{}{}},
 		InsecureAuth: true,
 	})
-	return server.Serve(ln)
+}
+
+// Accept screens connections, wraps them, and hands each one to server.
+func Accept(ln net.Listener, server *imapserver.Server, cfg config.Config) error {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		if chaos.Hit(cfg.Global.PreAuthConnect.RejectRate) {
+			conn.Close()
+			continue
+		}
+		wrapped := newHangConn(conn, cfg, func() {
+			if chaos.Hit(cfg.Global.Connect.RejectRate) {
+				conn.Write([]byte("* BYE injected\r\n"))
+				conn.Close()
+			}
+		})
+		go server.Serve(&singleListener{conn: wrapped, done: make(chan struct{})})
+	}
+}
+
+// singleListener yields one connection and then waits until closed.
+type singleListener struct {
+	conn net.Conn
+	once sync.Once
+	done chan struct{}
+}
+
+func (l *singleListener) Accept() (net.Conn, error) {
+	var conn net.Conn
+	l.once.Do(func() {
+		conn = l.conn
+		l.conn = nil
+	})
+	if conn != nil {
+		return conn, nil
+	}
+	<-l.done
+	return nil, net.ErrClosed
+}
+
+func (l *singleListener) Close() error {
+	if l.done != nil {
+		select {
+		case <-l.done:
+		default:
+			close(l.done)
+		}
+	}
+	return nil
+}
+
+func (l *singleListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
 }
 
 type session struct {
 	cfg      config.Config
 	users    *store.Users
+	conn     net.Conn
 	box      *store.Mailbox
 	selected int
 	open     bool
@@ -44,6 +103,9 @@ type session struct {
 func (s *session) Close() error { return nil }
 
 func (s *session) Login(username, password string) error {
+	if err := s.gate(false); err != nil {
+		return err
+	}
 	want := s.cfg.AuthPassword
 	if want != "" && subtle.ConstantTimeCompare([]byte(password), []byte(want)) != 1 {
 		return &imap.Error{Type: imap.StatusResponseTypeNo, Text: "authentication failed"}
@@ -53,6 +115,9 @@ func (s *session) Login(username, password string) error {
 }
 
 func (s *session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectData, error) {
+	if err := s.gate(true); err != nil {
+		return nil, err
+	}
 	if !strings.EqualFold(mailbox, inbox) {
 		return nil, unsupported("mailbox not found")
 	}
@@ -69,6 +134,9 @@ func (s *session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectDat
 }
 
 func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, _ *imap.ListOptions) error {
+	if err := s.gate(true); err != nil {
+		return err
+	}
 	for _, pattern := range patterns {
 		if imapserver.MatchList(inbox, '/', ref, pattern) {
 			if err := w.WriteList(&imap.ListData{Delim: '/', Mailbox: inbox}); err != nil {
@@ -80,6 +148,9 @@ func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, 
 }
 
 func (s *session) Status(mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
+	if err := s.gate(true); err != nil {
+		return nil, err
+	}
 	if !strings.EqualFold(mailbox, inbox) {
 		return nil, unsupported("mailbox not found")
 	}
@@ -100,6 +171,9 @@ func (s *session) Status(mailbox string, options *imap.StatusOptions) (*imap.Sta
 }
 
 func (s *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria, _ *imap.SearchOptions) (*imap.SearchData, error) {
+	if err := s.gate(true); err != nil {
+		return nil, err
+	}
 	if !searchSupported(criteria) {
 		return nil, unsupported("unsupported search")
 	}
@@ -153,6 +227,9 @@ func searchSupported(c *imap.SearchCriteria) bool {
 }
 
 func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *imap.FetchOptions) error {
+	if err := s.gate(true); err != nil {
+		return err
+	}
 	if !fetchSupported(options) {
 		return unsupported("unsupported fetch item")
 	}
@@ -266,6 +343,9 @@ func flagsOf(rec store.Record) []imap.Flag {
 }
 
 func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) error {
+	if err := s.gate(true); err != nil {
+		return err
+	}
 	if options != nil && options.UnchangedSince != 0 {
 		return unsupported("unsupported store modifier")
 	}
@@ -306,28 +386,38 @@ func (s *session) Poll(w *imapserver.UpdateWriter, _ bool) error {
 	return nil
 }
 
-func (s *session) Create(string, *imap.CreateOptions) error { return unsupported("not supported") }
-func (s *session) Delete(string) error                      { return unsupported("not supported") }
-func (s *session) Rename(string, string, *imap.RenameOptions) error {
+func (s *session) refuse() error {
+	if err := s.gate(true); err != nil {
+		return err
+	}
 	return unsupported("not supported")
 }
-func (s *session) Subscribe(string) error   { return unsupported("not supported") }
-func (s *session) Unsubscribe(string) error { return unsupported("not supported") }
+
+func (s *session) Create(string, *imap.CreateOptions) error { return s.refuse() }
+func (s *session) Delete(string) error                      { return s.refuse() }
+func (s *session) Rename(string, string, *imap.RenameOptions) error {
+	return s.refuse()
+}
+func (s *session) Subscribe(string) error   { return s.refuse() }
+func (s *session) Unsubscribe(string) error { return s.refuse() }
 func (s *session) Append(string, imap.LiteralReader, *imap.AppendOptions) (*imap.AppendData, error) {
-	return nil, unsupported("not supported")
+	return nil, s.refuse()
 }
 func (s *session) Idle(*imapserver.UpdateWriter, <-chan struct{}) error {
-	return unsupported("not supported")
+	return s.refuse()
 }
 func (s *session) Unselect() error {
+	if err := s.gate(true); err != nil {
+		return err
+	}
 	s.open = false
 	return nil
 }
 func (s *session) Expunge(*imapserver.ExpungeWriter, *imap.UIDSet) error {
-	return unsupported("not supported")
+	return s.refuse()
 }
 func (s *session) Copy(imap.NumSet, string) (*imap.CopyData, error) {
-	return nil, unsupported("not supported")
+	return nil, s.refuse()
 }
 
 func unsupported(text string) error {
