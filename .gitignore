@@ -1,5 +1,18 @@
-# Design notes produced by the superpowers workflow. Not part of the tool.
+# Superpowers workflow. Specs, plans, and the local ledger are not part of the tool.
+.superpowers/
 docs/superpowers/
+
+# Local config. config.example.json stays tracked: it has an empty password.
+config.json
+config.local.json
+*.local.json
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
 
 # Go build output
 /imap-chaos
