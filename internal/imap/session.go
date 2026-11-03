@@ -1,0 +1,335 @@
+// Package imapchaos serves the read-only IMAP command set used by the mock.
+package imapchaos
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/subtle"
+	"io"
+	"net"
+	"strings"
+
+	"github.com/emersion/go-message/textproto"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapserver"
+
+	"imap-chaos/internal/config"
+	"imap-chaos/internal/message"
+	"imap-chaos/internal/store"
+)
+
+const inbox = "INBOX"
+
+// Serve accepts connections on ln until it is closed.
+func Serve(ln net.Listener, cfg config.Config, users *store.Users) error {
+	server := imapserver.New(&imapserver.Options{
+		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			return &session{cfg: cfg, users: users}, &imapserver.GreetingData{}, nil
+		},
+		Caps:         imap.CapSet{imap.CapIMAP4rev1: struct{}{}},
+		InsecureAuth: true,
+	})
+	return server.Serve(ln)
+}
+
+type session struct {
+	cfg      config.Config
+	users    *store.Users
+	box      *store.Mailbox
+	selected int
+	open     bool
+}
+
+func (s *session) Close() error { return nil }
+
+func (s *session) Login(username, password string) error {
+	want := s.cfg.AuthPassword
+	if want != "" && subtle.ConstantTimeCompare([]byte(password), []byte(want)) != 1 {
+		return &imap.Error{Type: imap.StatusResponseTypeNo, Text: "authentication failed"}
+	}
+	s.box = s.users.Login(username)
+	return nil
+}
+
+func (s *session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectData, error) {
+	if !strings.EqualFold(mailbox, inbox) {
+		return nil, unsupported("mailbox not found")
+	}
+	records, validity, next := s.box.Snapshot()
+	s.selected = len(records)
+	s.open = true
+	return &imap.SelectData{
+		Flags:          []imap.Flag{imap.FlagSeen},
+		PermanentFlags: []imap.Flag{imap.FlagSeen},
+		NumMessages:    uint32(len(records)),
+		UIDNext:        imap.UID(next),
+		UIDValidity:    validity,
+	}, nil
+}
+
+func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, _ *imap.ListOptions) error {
+	for _, pattern := range patterns {
+		if imapserver.MatchList(inbox, '/', ref, pattern) {
+			if err := w.WriteList(&imap.ListData{Delim: '/', Mailbox: inbox}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *session) Status(mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
+	if !strings.EqualFold(mailbox, inbox) {
+		return nil, unsupported("mailbox not found")
+	}
+	if options.NumRecent || options.NumDeleted || options.Size || options.AppendLimit || options.DeletedStorage || options.HighestModSeq {
+		return nil, unsupported("unsupported status item")
+	}
+	records, validity, next := s.box.Snapshot()
+	data := &imap.StatusData{Mailbox: inbox, UIDNext: imap.UID(next), UIDValidity: validity}
+	if options.NumMessages {
+		n := uint32(len(records))
+		data.NumMessages = &n
+	}
+	if options.NumUnseen {
+		n := uint32(s.box.Unseen())
+		data.NumUnseen = &n
+	}
+	return data, nil
+}
+
+func (s *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria, _ *imap.SearchOptions) (*imap.SearchData, error) {
+	if !searchSupported(criteria) {
+		return nil, unsupported("unsupported search")
+	}
+	records, _, _ := s.box.Snapshot()
+	unseenOnly := len(criteria.NotFlag) == 1 && criteria.NotFlag[0] == imap.FlagSeen
+	var nums []uint32
+	for i, rec := range records {
+		if unseenOnly && rec.Seen {
+			continue
+		}
+		if kind == imapserver.NumKindUID {
+			nums = append(nums, rec.UID)
+		} else {
+			nums = append(nums, uint32(i+1))
+		}
+	}
+	data := &imap.SearchData{}
+	if kind == imapserver.NumKindUID {
+		var set imap.UIDSet
+		for _, n := range nums {
+			set.AddNum(imap.UID(n))
+		}
+		data.All = set
+	} else {
+		var set imap.SeqSet
+		for _, n := range nums {
+			set.AddNum(n)
+		}
+		data.All = set
+	}
+	return data, nil
+}
+
+func searchSupported(c *imap.SearchCriteria) bool {
+	if len(c.SeqNum) > 0 || len(c.UID) > 0 || len(c.Header) > 0 || len(c.Body) > 0 || len(c.Text) > 0 {
+		return false
+	}
+	if len(c.Flag) > 0 || len(c.Not) > 0 || len(c.Or) > 0 || c.ModSeq != nil {
+		return false
+	}
+	if !c.Since.IsZero() || !c.Before.IsZero() || !c.SentSince.IsZero() || !c.SentBefore.IsZero() {
+		return false
+	}
+	if c.Larger != 0 || c.Smaller != 0 {
+		return false
+	}
+	if len(c.NotFlag) > 1 || (len(c.NotFlag) == 1 && c.NotFlag[0] != imap.FlagSeen) {
+		return false
+	}
+	return true
+}
+
+func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *imap.FetchOptions) error {
+	if !fetchSupported(options) {
+		return unsupported("unsupported fetch item")
+	}
+	records, _, _ := s.box.Snapshot()
+	for i, rec := range records {
+		seq := uint32(i + 1)
+		if !containsNum(numSet, seq, rec.UID) {
+			continue
+		}
+		msg := w.CreateMessage(seq)
+		if options.UID {
+			msg.WriteUID(imap.UID(rec.UID))
+		}
+		if options.Flags {
+			msg.WriteFlags(flagsOf(rec))
+		}
+		if options.InternalDate {
+			msg.WriteInternalDate(rec.Internal)
+		}
+		if options.RFC822Size {
+			msg.WriteRFC822Size(int64(rec.Size))
+		}
+		body := message.Generate(rec.UID, rec.Size)
+		if options.Envelope {
+			msg.WriteEnvelope(imapserver.ExtractEnvelope(headerOf(body)))
+		}
+		if options.BodyStructure != nil {
+			msg.WriteBodyStructure(imapserver.ExtractBodyStructure(bytesReader(body)))
+		}
+		markSeen := false
+		for _, section := range options.BodySection {
+			chunk := sliceBody(body, section)
+			writer := msg.WriteBodySection(section, int64(len(chunk)))
+			if _, err := writer.Write(chunk); err != nil {
+				writer.Close()
+				return err
+			}
+			if err := writer.Close(); err != nil {
+				return err
+			}
+			if !section.Peek && section.Specifier == imap.PartSpecifierNone && len(section.Part) == 0 {
+				markSeen = true
+			}
+		}
+		if err := msg.Close(); err != nil {
+			return err
+		}
+		if markSeen {
+			s.box.SetSeen(rec.UID, true)
+		}
+	}
+	return nil
+}
+
+func fetchSupported(o *imap.FetchOptions) bool {
+	if len(o.BinarySection) > 0 || len(o.BinarySectionSize) > 0 || o.ModSeq || o.ChangedSince != 0 {
+		return false
+	}
+	for _, section := range o.BodySection {
+		if section.Specifier != imap.PartSpecifierNone && section.Specifier != imap.PartSpecifierText && section.Specifier != imap.PartSpecifierHeader {
+			return false
+		}
+		if len(section.Part) > 0 || len(section.HeaderFields) > 0 || len(section.HeaderFieldsNot) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func sliceBody(body []byte, section *imap.FetchItemBodySection) []byte {
+	if section.Partial == nil {
+		return body
+	}
+	offset := int(section.Partial.Offset)
+	if offset >= len(body) {
+		return nil
+	}
+	end := offset + int(section.Partial.Size)
+	if end > len(body) {
+		end = len(body)
+	}
+	return body[offset:end]
+}
+
+func headerOf(body []byte) textproto.Header {
+	h, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(body)))
+	if err != nil {
+		return textproto.Header{}
+	}
+	return h
+}
+
+func containsNum(numSet imap.NumSet, seq, uid uint32) bool {
+	switch set := numSet.(type) {
+	case imap.UIDSet:
+		return set.Contains(imap.UID(uid))
+	case imap.SeqSet:
+		return set.Contains(seq)
+	default:
+		return false
+	}
+}
+
+func bytesReader(body []byte) io.Reader { return bytes.NewReader(body) }
+
+func flagsOf(rec store.Record) []imap.Flag {
+	if rec.Seen {
+		return []imap.Flag{imap.FlagSeen}
+	}
+	return nil
+}
+
+func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) error {
+	if options != nil && options.UnchangedSince != 0 {
+		return unsupported("unsupported store modifier")
+	}
+	if flags.Op == imap.StoreFlagsSet || len(flags.Flags) != 1 || flags.Flags[0] != imap.FlagSeen {
+		return unsupported("only \\Seen may be stored")
+	}
+	seen := flags.Op == imap.StoreFlagsAdd
+	records, _, _ := s.box.Snapshot()
+	for i, rec := range records {
+		if !containsNum(numSet, uint32(i+1), rec.UID) {
+			continue
+		}
+		s.box.SetSeen(rec.UID, seen)
+		if flags.Silent {
+			continue
+		}
+		msg := w.CreateMessage(uint32(i + 1))
+		msg.WriteUID(imap.UID(rec.UID))
+		updated := rec
+		updated.Seen = seen
+		msg.WriteFlags(flagsOf(updated))
+		if err := msg.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *session) Poll(w *imapserver.UpdateWriter, _ bool) error {
+	if s.box == nil || !s.open {
+		return nil
+	}
+	records, _, _ := s.box.Snapshot()
+	if len(records) != s.selected {
+		s.selected = len(records)
+		return w.WriteNumMessages(uint32(len(records)))
+	}
+	return nil
+}
+
+func (s *session) Create(string, *imap.CreateOptions) error { return unsupported("not supported") }
+func (s *session) Delete(string) error                      { return unsupported("not supported") }
+func (s *session) Rename(string, string, *imap.RenameOptions) error {
+	return unsupported("not supported")
+}
+func (s *session) Subscribe(string) error   { return unsupported("not supported") }
+func (s *session) Unsubscribe(string) error { return unsupported("not supported") }
+func (s *session) Append(string, imap.LiteralReader, *imap.AppendOptions) (*imap.AppendData, error) {
+	return nil, unsupported("not supported")
+}
+func (s *session) Idle(*imapserver.UpdateWriter, <-chan struct{}) error {
+	return unsupported("not supported")
+}
+func (s *session) Unselect() error {
+	s.open = false
+	return nil
+}
+func (s *session) Expunge(*imapserver.ExpungeWriter, *imap.UIDSet) error {
+	return unsupported("not supported")
+}
+func (s *session) Copy(imap.NumSet, string) (*imap.CopyData, error) {
+	return nil, unsupported("not supported")
+}
+
+func unsupported(text string) error {
+	return &imap.Error{Type: imap.StatusResponseTypeNo, Text: text}
+}
