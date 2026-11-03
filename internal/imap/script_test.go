@@ -2,6 +2,7 @@ package imapchaos
 
 import (
 	"bufio"
+	"bytes"
 	"net"
 	"strings"
 	"testing"
@@ -162,6 +163,20 @@ func itoa(n int) string {
 	return string(b[i:])
 }
 
+func lengthOf(parts [][]byte) int {
+	if len(parts) == 0 {
+		return -1
+	}
+	return len(parts[0])
+}
+
+func firstBytes(parts [][]byte) []byte {
+	if len(parts) == 0 {
+		return nil
+	}
+	return parts[0]
+}
+
 func contains(lines []string, want string) bool {
 	for _, line := range lines {
 		if strings.Contains(line, want) {
@@ -259,7 +274,10 @@ func TestSelectAndList(t *testing.T) {
 }
 
 func TestSearchFetchAndSeen(t *testing.T) {
-	_, addr := startServer(t, testConfig(0))
+	cfg := testConfig(0)
+	cfg.Global.InitialMail.MailSizeMin = 600
+	cfg.Global.InitialMail.MailSizeMax = 600
+	_, addr := startServer(t, cfg)
 	s := dialScript(t, addr)
 	s.command("LOGIN a x")
 	s.command("SELECT INBOX")
@@ -276,9 +294,13 @@ func TestSearchFetchAndSeen(t *testing.T) {
 	if !strings.Contains(denied, " NO ") {
 		t.Fatalf("unsupported search %s", denied)
 	}
+	one, _, done := s.command("UID SEARCH 1")
+	if !strings.Contains(done, " OK ") || !contains(one, "SEARCH") || !contains(one, "1") {
+		t.Fatalf("uid search 1: %v %s", one, done)
+	}
 
 	_, first, done := s.command("UID FETCH 1 (UID RFC822.SIZE BODY.PEEK[])")
-	if !strings.Contains(done, " OK ") || len(first) != 1 || len(first[0]) != 200 {
+	if !strings.Contains(done, " OK ") || len(first) != 1 || len(first[0]) != 600 {
 		t.Fatalf("peek len %d done %s", len(first), done)
 	}
 	_, second, _ := s.command("UID FETCH 1 (BODY.PEEK[])")
@@ -288,6 +310,18 @@ func TestSearchFetchAndSeen(t *testing.T) {
 	still, _, _ := s.command("UID SEARCH UNSEEN")
 	if !contains(still, "1") {
 		t.Fatal("peek marked seen")
+	}
+
+	_, header, _ := s.command("UID FETCH 1 (BODY.PEEK[HEADER])")
+	if len(header) != 1 || len(header[0]) >= 600 || !bytes.Contains(header[0], []byte("Subject:")) {
+		t.Fatalf("header parts %d len %d", len(header), lengthOf(header))
+	}
+	_, text, _ := s.command("UID FETCH 1 (BODY.PEEK[TEXT])")
+	if len(text) != 1 || len(text[0]) == 0 || bytes.Contains(text[0], []byte("Subject:")) {
+		t.Fatalf("text len %d", len(text))
+	}
+	if len(header[0])+len(text[0])+2 != 600 {
+		t.Fatalf("header %d + text %d do not make the message", len(header[0]), len(text[0]))
 	}
 
 	s.command("UID FETCH 1 (BODY[])")

@@ -14,7 +14,9 @@ go run ./cmd/imap-chaos -config config.json
 
 ## 命令
 
-服务器只广告 `IMAP4rev1`。`SELECT` 和 `EXAMINE` 都以只读方式打开邮箱。`STORE` 只能增删 `\Seen`。`SEARCH` 只支持 `ALL`、UID 集合和 `UNSEEN`，带了别的条件就回 `NO`。
+服务器只在配置里声明 `IMAP4rev1`。所用的协议库还会自行加上 `AUTH=PLAIN`、`SASL-IR`、`LITERAL-`、`IDLE`、`ENABLE`、`UNSELECT`、`UTF8=ACCEPT`，这些不是本工具实现的扩展。`IDLE` 在客户端发送 `DONE` 之前不会返回；`APPEND` 会先要正文，收齐之后才回 `NO`。`NAMESPACE` 和 `MOVE` 回 `BAD`，因为库把它们当成未实现的扩展，而不是一条被拒绝的命令。
+
+`SELECT` 和 `EXAMINE` 都不修改邮箱。`EXAMINE` 的完成码是 `READ-ONLY`。`SELECT` 的完成码仍是 `READ-WRITE`，这是库按命令名决定的，本工具改不了；写命令照样回 `NO`。`STORE` 只能增删 `\Seen`。`SEARCH` 支持 `ALL`、序号或 UID 范围，以及 `UNSEEN`，带了别的条件就回 `NO`。
 
 | 命令 | 结果 | 做什么 |
 |---|---|---|

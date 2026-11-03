@@ -181,6 +181,9 @@ func (s *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria,
 	unseenOnly := len(criteria.NotFlag) == 1 && criteria.NotFlag[0] == imap.FlagSeen
 	var nums []uint32
 	for i, rec := range records {
+		if !matchesSet(criteria, kind, uint32(i+1), rec.UID) {
+			continue
+		}
 		if unseenOnly && rec.Seen {
 			continue
 		}
@@ -207,8 +210,31 @@ func (s *session) Search(kind imapserver.NumKind, criteria *imap.SearchCriteria,
 	return data, nil
 }
 
+func matchesSet(c *imap.SearchCriteria, kind imapserver.NumKind, seq, uid uint32) bool {
+	if kind == imapserver.NumKindUID {
+		for _, set := range c.UID {
+			if !set.Contains(imap.UID(uid)) {
+				return false
+			}
+		}
+		number := uid
+		for _, set := range c.SeqNum {
+			if !set.Contains(number) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, set := range c.SeqNum {
+		if !set.Contains(seq) {
+			return false
+		}
+	}
+	return true
+}
+
 func searchSupported(c *imap.SearchCriteria) bool {
-	if len(c.SeqNum) > 0 || len(c.UID) > 0 || len(c.Header) > 0 || len(c.Body) > 0 || len(c.Text) > 0 {
+	if len(c.Header) > 0 || len(c.Body) > 0 || len(c.Text) > 0 {
 		return false
 	}
 	if len(c.Flag) > 0 || len(c.Not) > 0 || len(c.Or) > 0 || c.ModSeq != nil {
@@ -280,7 +306,7 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 			if err := writer.Close(); err != nil {
 				return err
 			}
-			if !section.Peek && section.Specifier == imap.PartSpecifierNone && len(section.Part) == 0 {
+			if !section.Peek && len(section.Part) == 0 {
 				markSeen = true
 			}
 		}
@@ -302,7 +328,7 @@ func fetchSupported(o *imap.FetchOptions) bool {
 		if section.Specifier != imap.PartSpecifierNone && section.Specifier != imap.PartSpecifierText && section.Specifier != imap.PartSpecifierHeader {
 			return false
 		}
-		if len(section.Part) > 0 || len(section.HeaderFields) > 0 || len(section.HeaderFieldsNot) > 0 {
+		if len(section.Part) > 0 {
 			return false
 		}
 	}
@@ -310,6 +336,25 @@ func fetchSupported(o *imap.FetchOptions) bool {
 }
 
 func sliceBody(body []byte, section *imap.FetchItemBodySection) []byte {
+	split := bytes.Index(body, []byte("\r\n\r\n"))
+	switch section.Specifier {
+	case imap.PartSpecifierHeader:
+		if split < 0 {
+			body = nil
+			break
+		}
+		header := body[:split]
+		if len(section.HeaderFields) > 0 || len(section.HeaderFieldsNot) > 0 {
+			header = filterHeader(header, section.HeaderFields, section.HeaderFieldsNot)
+		}
+		body = append(header, "\r\n"...)
+	case imap.PartSpecifierText:
+		if split < 0 {
+			body = nil
+		} else {
+			body = body[split+4:]
+		}
+	}
 	if section.Partial == nil {
 		return body
 	}
@@ -344,6 +389,37 @@ func containsNum(numSet imap.NumSet, seq, uid uint32) bool {
 }
 
 func bytesReader(body []byte) io.Reader { return bytes.NewReader(body) }
+
+func filterHeader(header []byte, want, skip []string) []byte {
+	keep := func(name string) bool {
+		if len(want) > 0 {
+			for _, field := range want {
+				if strings.EqualFold(field, name) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, field := range skip {
+			if strings.EqualFold(field, name) {
+				return false
+			}
+		}
+		return true
+	}
+	var out []byte
+	for _, line := range bytes.Split(header, []byte("\r\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		name, _, _ := strings.Cut(string(line), ":")
+		if keep(strings.TrimSpace(name)) {
+			out = append(out, line...)
+			out = append(out, "\r\n"...)
+		}
+	}
+	return out
+}
 
 func flagsOf(rec store.Record) []imap.Flag {
 	if rec.Seen {
