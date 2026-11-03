@@ -9,7 +9,7 @@ make build
 ./imap-chaos -config config.json
 ```
 
-`make build` 固定输出 `./imap-chaos`，不依赖 `cmd` 目录的名字。`make test` 跑全部测试，`make clean` 删掉这个产物。也可以直接 `go run ./cmd/imap-chaos -config config.json`。
+`make build` 输出 `./imap-chaos`。`make test` 跑全部测试，`make clean` 删掉这个产物。也可以直接 `go run . -config config.json`。
 
 `-config` 缺省时读取当前目录的 `config.json`。配置读不出来或字段不合法时，进程把原因写到标准错误，以状态码 2 退出，不会开始监听。`config.example.json` 是一份可直接修改的起点。
 
