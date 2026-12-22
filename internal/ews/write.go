@@ -434,7 +434,10 @@ func (s *Server) opItemWrite(action string, actionNode *xmlNode, user *mailbox.U
 		}
 		return fmt.Sprintf(`<m:%sResponse><m:ResponseMessages><m:%sResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>%s</m:Items></m:%sResponseMessage></m:ResponseMessages></m:%sResponse>`, action, action, items.String(), action, action)
 	default: // DeleteItem
-		deleteType := "MoveToDeletedItems"
+		deleteType := actionNode.Attr["DeleteType"]
+		if deleteType == "" {
+			deleteType = "MoveToDeletedItems"
+		}
 		if n := actionNode.find("DeleteType"); n != nil {
 			deleteType = n.text()
 		}
