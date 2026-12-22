@@ -7,7 +7,7 @@ GOENV := CGO_ENABLED=0
 all: build
 
 build:
-	$(GOENV) $(GO) build -o $(BIN) ./cmd/mail-chaos
+	$(GOENV) $(GO) build -o $(BIN) .
 
 test:
 	$(GO) test ./...

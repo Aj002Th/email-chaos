@@ -4,7 +4,7 @@
 
 **Goal:** 按 `docs/superpowers/specs/2026-12-22-email-mock-server-design.md` 用 Go 从零实现单二进制、内存态、同时支持 IMAP / EWS / Graph 且带配置驱动故障注入的 `mail-chaos`。
 
-**Architecture:** 共享 `internal/core` 邮箱内核（身份与令牌、邮箱/文件夹/邮件元数据、增量日志、确定性流式 MIME 生成、新邮件调度）+ 三个协议适配器（IMAP、EWS、Graph）+ 独立 `internal/fault` 故障层 + `internal/server` 聚合运行时与可选管理端口。`master` 视为全新项目：Task 1 删除旧 `feature/imap-chaos` 的 `imap-chaos` 代码，保留该分支作为参考。
+**Architecture:** 共享 `internal` 邮箱内核包（`identity`、`mailbox`、`changes`、`messagegen`、`scheduler`）+ 三个协议适配器（`internal/imap`、`internal/ews`、`internal/graph`）+ 独立 `internal/fault` 故障层 + `internal/server` 聚合运行时与可选管理端口。`master` 视为全新项目：Task 1 删除旧 `feature/imap-chaos` 的 `imap-chaos` 代码，保留该分支作为参考。目录采用扁平布局：根目录 `main.go` 作为 CLI 入口，协议和内核各占一层 `internal/<pkg>`，不设 `cmd/`、`internal/core/`、`internal/protocol/` 额外嵌套。
 
 **Tech Stack:** Go 1.25；`github.com/emersion/go-imap/v2 v2.0.0-beta.8`（本地最小补丁 fork 支持 `ID`）；`github.com/emersion/go-message v0.18.2`；`github.com/emersion/go-sasl`；`golang.org/x/crypto`（md4）；`golang.org/x/time/rate`；`gopkg.in/yaml.v3`；标准库 `net/http`、`encoding/xml`、`encoding/json`、`log/slog`、`testing`。
 
@@ -14,7 +14,7 @@
 
 ## Global Constraints
 
-- 模块名 `mail-chaos`，可执行文件 `mail-chaos`，入口 `cmd/mail-chaos/`。
+- 模块名 `mail-chaos`，可执行文件 `mail-chaos`，入口根目录 `main.go`（`package main`）。
 - 不得引入 `ksogit.kingsoft.net` 或其他私有仓库依赖；`go list -m all` 只能出现标准库与开源模块（含本地 `third_party/go-imap` 替换）。
 - 内存态：无数据库、无持久化邮箱文件；进程退出数据清空。邮件正文/附件不得整封驻留内存，只有客户端 APPEND/创建写入的原始邮件字节例外。
 - 所有概率 ∈ `[0,1]`；概率 0 从不触发、概率 1 总是触发；测试不得依赖随机序列。
@@ -51,7 +51,7 @@
 
 **Files:**
 - Delete: `main.go`, `main_test.go`, `config.example.json`, `Makefile`, `README.md`, `go.mod`, `go.sum`, `internal/chaos/`, `internal/config/`, `internal/imap/`, `internal/message/`, `internal/store/`
-- Create: `go.mod`, `.gitignore`, `Makefile`, `README.md`, `cmd/mail-chaos/main.go`, `cmd/mail-chaos/main_test.go`
+- Create: `go.mod`, `.gitignore`, `Makefile`, `README.md`, `main.go`, `main_test.go`
 
 **Interfaces:**
 - Produces: `func Run(args []string, stdout, stderr io.Writer) int`（`package main`）以及 `const version = "dev"`；`Run([]string{"version"}, ...)` 输出包含 `mail-chaos` 与版本号；未知子命令向 stderr 打印用法并返回 2。
@@ -75,11 +75,11 @@ require (
 )
 ```
 
-`.gitignore` 包含 `/mail-chaos`、`*.test`、`*.out`、`coverage.*`、`config.yaml`、`*.local.yaml`、`.env*`、`*.pem`、`*.key`（不要把 `docs/superpowers/` 重新加入忽略；spec 已跟踪）。`Makefile` 提供 `build`（`CGO_ENABLED=0 go build -o mail-chaos ./cmd/mail-chaos`）、`test`、`vet`、`race`（`go test -race ./...`）。
+`.gitignore` 包含 `/mail-chaos`、`*.test`、`*.out`、`coverage.*`、`config.yaml`、`*.local.yaml`、`.env*`、`*.pem`、`*.key`（不要把 `docs/superpowers/` 重新加入忽略；spec 已跟踪）。`Makefile` 提供 `build`（`CGO_ENABLED=0 go build -o mail-chaos .`）、`test`、`vet`、`race`（`go test -race ./...`）。
 
 - [ ] **Step 2: 写 CLI 骨架测试（先失败）**
 
-`cmd/mail-chaos/main_test.go`：
+`main_test.go`：
 
 ```go
 func TestRunVersion(t *testing.T) {
@@ -95,11 +95,11 @@ func TestRunUnknownCommandExit2(t *testing.T) {
 
 - [ ] **Step 3: 运行测试确认失败**
 
-Run: `go test ./cmd/mail-chaos -run TestRun`；Expected: FAIL（`Run` 未定义）。
+Run: `go test . -run TestRun`；Expected: FAIL（`Run` 未定义）。
 
 - [ ] **Step 4: 实现 CLI 骨架**
 
-`cmd/mail-chaos/main.go`：`main()` 调用 `os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr))`；`Run` 分发 `version`（输出 `mail-chaos dev\n`）、`serve` / `validate` / `profile`（暂打印 `not implemented` 到 stderr 返回 1，Task 16 接通）、无参数默认等价 `serve`、未知命令打印 `usage: mail-chaos [serve|validate|profile|version]` 返回 2。创建初始 `README.md`（项目名与 spec 路径）。
+`main.go`：`main()` 调用 `os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr))`；`Run` 分发 `version`（输出 `mail-chaos dev\n`）、`serve` / `validate` / `profile`（暂打印 `not implemented` 到 stderr 返回 1，Task 16 接通）、无参数默认等价 `serve`、未知命令打印 `usage: mail-chaos [serve|validate|profile|version]` 返回 2。创建初始 `README.md`（项目名与 spec 路径）。
 
 - [ ] **Step 5: 跑测试并提交**
 
@@ -277,7 +277,7 @@ Run: `go test ./internal/changes`；Expected: FAIL。
 ### Task 5: 确定性流式邮件生成器与原始 MIME 视图
 
 **Files:**
-- Create: `internal/core/messagegen/messagegen.go`, `generate.go`, `raw.go`, `messagegen_test.go`
+- Create: `internal/messagegen/messagegen.go`, `generate.go`, `raw.go`, `messagegen_test.go`
 
 **Interfaces:**
 ```go
@@ -324,7 +324,7 @@ func ParseRaw(raw []byte) (Message, error)
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./internal/core/messagegen`；Expected: FAIL。
+Run: `go test ./internal/messagegen`；Expected: FAIL。
 
 - [ ] **Step 3: 实现**
 
@@ -332,14 +332,14 @@ Run: `go test ./internal/core/messagegen`；Expected: FAIL。
 
 - [ ] **Step 4: 提交**
 
-Run: `go test ./internal/core/messagegen`；Expected: PASS。`git add internal/core/messagegen && git commit -m "Add deterministic streaming MIME generator"`。
+Run: `go test ./internal/messagegen`；Expected: PASS。`git add internal/messagegen && git commit -m "Add deterministic streaming MIME generator"`。
 
 ---
 
 ### Task 6: 邮箱内核：用户、文件夹、邮件元数据、稀疏存量与变更发射
 
 **Files:**
-- Create: `internal/core/mailbox/store.go`, `user.go`, `folders.go`, `messages.go`, `sparse.go`, `mailbox_test.go`
+- Create: `internal/mailbox/store.go`, `user.go`, `folders.go`, `messages.go`, `sparse.go`, `mailbox_test.go`
 
 **Interfaces:**
 ```go
@@ -402,18 +402,18 @@ func (u *User) Expunge(folderID string, uids []uint32) ([]uint32, error) // 删�
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./internal/core/mailbox`；Expected: FAIL。
+Run: `go test ./internal/mailbox`；Expected: FAIL。
 
 - [ ] **Step 3: 实现并提交**
 
-实现上述方法；内部 `folderState` 保存 `initialCount`、`overrides map[uint32]override`、`appended []appendedMessage`、`nextUID`、`uidValidity`；`MessageID` 编码/分配保证用户内唯一；`Journal` 随用户创建。Run: `go test ./internal/core/mailbox -race && go vet ./internal/core/mailbox`；Expected: PASS。`git add internal/core/mailbox && git commit -m "Add protocol-neutral in-memory mailbox core"`。
+实现上述方法；内部 `folderState` 保存 `initialCount`、`overrides map[uint32]override`、`appended []appendedMessage`、`nextUID`、`uidValidity`；`MessageID` 编码/分配保证用户内唯一；`Journal` 随用户创建。Run: `go test ./internal/mailbox -race && go vet ./internal/mailbox`；Expected: PASS。`git add internal/mailbox && git commit -m "Add protocol-neutral in-memory mailbox core"`。
 
 ---
 
 ### Task 7: 统一身份认证、OAuth 令牌与 NTLMv2 校验
 
 **Files:**
-- Create: `internal/core/identity/identity.go`, `tokens.go`, `ntlm.go`, `identity_test.go`
+- Create: `internal/identity/identity.go`, `tokens.go`, `ntlm.go`, `identity_test.go`
 
 **Interfaces:**
 ```go
@@ -447,18 +447,18 @@ func (s *Service) FinishNTLM(state *NTLMState, type3 []byte) (Identity, error)
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./internal/core/identity`；Expected: FAIL。
+Run: `go test ./internal/identity`；Expected: FAIL。
 
 - [ ] **Step 3: 实现并提交**
 
-实现时所有配置字段都从 `cfg.Current()` 实时读取（支持热加载）；令牌与 refresh 映射用 mutex 保护；过期清理在查询时进行。Run: `go test ./internal/core/identity && go vet ./internal/core/identity`；Expected: PASS。`git add internal/core/identity && git commit -m "Add unified authentication, OAuth tokens and NTLMv2"`。
+实现时所有配置字段都从 `cfg.Current()` 实时读取（支持热加载）；令牌与 refresh 映射用 mutex 保护；过期清理在查询时进行。Run: `go test ./internal/identity && go vet ./internal/identity`；Expected: PASS。`git add internal/identity && git commit -m "Add unified authentication, OAuth tokens and NTLMv2"`。
 
 ---
 
 ### Task 8: 新邮件调度器（速率公式、突发、活跃用户）
 
 **Files:**
-- Create: `internal/core/scheduler/scheduler.go`, `scheduler_test.go`
+- Create: `internal/scheduler/scheduler.go`, `scheduler_test.go`
 
 **Interfaces:**
 ```go
@@ -483,11 +483,11 @@ func (s *Scheduler) Tick(now time.Time) // 测试可直接驱动：为每个域�
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./internal/core/scheduler`；Expected: FAIL。
+Run: `go test ./internal/scheduler`；Expected: FAIL。
 
 - [ ] **Step 3: 实现并提交**
 
-Run: `go test ./internal/core/scheduler -race && go vet ./internal/core/scheduler`；Expected: PASS。`git add internal/core/scheduler && git commit -m "Add new-mail scheduler with rate formula and bursts"`。
+Run: `go test ./internal/scheduler -race && go vet ./internal/scheduler`；Expected: PASS。`git add internal/scheduler && git commit -m "Add new-mail scheduler with rate formula and bursts"`。
 
 ---
 
@@ -544,14 +544,14 @@ Run: `go test ./internal/fault`；Expected: FAIL。
 ### Task 10: IMAP 适配器基础（本地 go-imap fork、认证、目录/选择/状态/文件夹/追加/写操作）
 
 **Files:**
-- Create: `third_party/go-imap/`（复制模块缓存 `github.com/emersion/go-imap/v2@v2.0.0-beta.8` 全量源码、LICENSE、go.mod；删除其测试缓存产物不需要；`PATCHES.md` 记录补丁）、`internal/protocol/imap/server.go`, `session.go`, `auth.go`, `mailbox.go`, `commands.go`, `session_test.go`
+- Create: `third_party/go-imap/`（复制模块缓存 `github.com/emersion/go-imap/v2@v2.0.0-beta.8` 全量源码、LICENSE、go.mod；删除其测试缓存产物不需要；`PATCHES.md` 记录补丁）、`internal/imap/server.go`, `session.go`, `auth.go`, `mailbox.go`, `commands.go`, `session_test.go`
 - Modify: `go.mod`（加 `replace github.com/emersion/go-imap/v2 => ./third_party/go-imap`）
 
 **Interfaces:**
 - `third_party/go-imap/imapserver` 补丁：
   - `session.go` 增加 `type SessionID interface { Session; ID(idData *imap.IDData) (*imap.IDData, error) }`。
   - 新增 `imapserver/id.go`：`func (c *Conn) handleID(dec *imapwire.Decoder) error`，解析 `ID NIL` 或 `ID (key value ...)` 成 `*imap.IDData`（可复用/移植 imapclient 的 key 映射逻辑），调用 `SessionID.ID`，写 untagged `* ID (...)` 响应（nil 数据写 `* ID NIL`），返回 nil；错误用 `imap.Error` BAD。`conn.go` 的 `readCommand` switch 增加 `case "ID": err = c.handleID(dec)`；`capability.go` 在 `availableCaps` 中对实现了 `SessionID` 的会话开放 `imap.CapID`（加到 authenticated caps；或直接加入 `addAvailableCaps` 列表并校验实现，保证未实现时不广告）。`server.go` newConn 检查若广告 CapID 则 session 必须实现 SessionID（panic 类似现有）。
-- `internal/protocol/imap`:
+- `internal/imap`:
 ```go
 type Server struct { /* unexported */ }
 func New(cfg *config.Store, ms *mailbox.Store, id *identity.Service, sched *scheduler.Scheduler, obs *metrics.Registry, logger *slog.Logger) (*Server, error)
@@ -576,23 +576,23 @@ func (s *Server) Close() error
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./internal/protocol/imap`；Expected: FAIL。
+Run: `go test ./internal/imap`；Expected: FAIL。
 
 - [ ] **Step 3: 复制 fork 并打补丁**
 
-`MOD=$(go env GOMODCACHE)/github.com/emersion/go-imap/v2@v2.0.0-beta.8 && mkdir -p third_party/go-imap && cp -a "$MOD"/. third_party/go-imap/ && chmod -R u+w third_party/go-imap`；在 `go.mod` 加 replace；按上面接口修改 `imapserver/session.go`/`conn.go`/`capability.go`/`server.go`，新增 `imapserver/id.go`；写 `PATCHES.md` 说明来源版本、改动文件、升级步骤。验证 `go test ./internal/protocol/imap -run TestIMAPID`。
+`MOD=$(go env GOMODCACHE)/github.com/emersion/go-imap/v2@v2.0.0-beta.8 && mkdir -p third_party/go-imap && cp -a "$MOD"/. third_party/go-imap/ && chmod -R u+w third_party/go-imap`；在 `go.mod` 加 replace；按上面接口修改 `imapserver/session.go`/`conn.go`/`capability.go`/`server.go`，新增 `imapserver/id.go`；写 `PATCHES.md` 说明来源版本、改动文件、升级步骤。验证 `go test ./internal/imap -run TestIMAPID`。
 
 - [ ] **Step 4: 实现 Session 基础命令并跑测试**
 
-Run: `go test ./internal/protocol/imap -v && go vet ./internal/protocol/imap`；Expected: PASS。`git add go.mod go.sum third_party/go-imap internal/protocol/imap && git commit -m "Add patched go-imap and IMAP session basics"`。
+Run: `go test ./internal/imap -v && go vet ./internal/imap`；Expected: PASS。`git add go.mod go.sum third_party/go-imap internal/imap && git commit -m "Add patched go-imap and IMAP session basics"`。
 
 ---
 
 ### Task 11: IMAP SEARCH/FETCH/IDLE 流式输出与故障接入
 
 **Files:**
-- Modify: `internal/protocol/imap/session.go`, `commands.go`, `mailbox.go`
-- Create: `internal/protocol/imap/fetch.go`, `search.go`, `idle.go`, `fetch_test.go`, `raw_test.go`
+- Modify: `internal/imap/session.go`, `commands.go`, `mailbox.go`
+- Create: `internal/imap/fetch.go`, `search.go`, `idle.go`, `fetch_test.go`, `raw_test.go`
 
 **Interfaces:**
 - `Session` 完整实现 Task 10 中留给本任务的 `Search`、`Fetch`、`Idle` 以及 `Poll` 的更新推送；`Fetch` 响应正文通过 `fc.NewBodyWriter(ctx, w)` 写出（section 写出包一层 body writer；header flags/envelope 等 metadata 不属于 body_transfer）。
@@ -611,18 +611,18 @@ Run: `go test ./internal/protocol/imap -v && go vet ./internal/protocol/imap`；
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./internal/protocol/imap`；Expected: FAIL（新测试）。
+Run: `go test ./internal/imap`；Expected: FAIL（新测试）。
 
 - [ ] **Step 3: 实现并提交**
 
-Run: `go test ./internal/protocol/imap -race -v && go vet ./internal/protocol/imap`；Expected: PASS。`git add internal/protocol/imap && git commit -m "Implement IMAP search, fetch, IDLE and fault-aware streaming"`。
+Run: `go test ./internal/imap -race -v && go vet ./internal/imap`；Expected: PASS。`git add internal/imap && git commit -m "Implement IMAP search, fetch, IDLE and fault-aware streaming"`。
 
 ---
 
 ### Task 12: EWS 基础：SOAP 分发、认证（Basic/NTLM/Bearer）与读操作
 
 **Files:**
-- Create: `internal/protocol/ews/server.go`, `soap.go`, `xml_types.go`, `auth.go`, `ntlm.go`, `folders.go`, `items.go`, `errors.go`, `ews_test.go`
+- Create: `internal/ews/server.go`, `soap.go`, `xml_types.go`, `auth.go`, `ntlm.go`, `folders.go`, `items.go`, `errors.go`, `ews_test.go`
 
 **Interfaces:**
 ```go
@@ -653,18 +653,18 @@ func (s *Server) Handler() http.Handler // 按当前 cfg.Protocols.EWS.Path 校�
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./internal/protocol/ews`；Expected: FAIL。
+Run: `go test ./internal/ews`；Expected: FAIL。
 
 - [ ] **Step 3: 实现并提交**
 
-XML 用 `encoding/xml` 结构体 + 通用 `soapEnvelope`、动态 Body 用 `xml.RawMessage`；所有响应字段按标准 EWS 命名空间 `http://schemas.microsoft.com/exchange/services/2006/types` 和 `.../messages`；时间格式 RFC3339（UTC）。Run: `go test ./internal/protocol/ews -race && go vet ./internal/protocol/ews`；Expected: PASS。`git add internal/protocol/ews && git commit -m "Add EWS SOAP server, auth and read operations"`。
+XML 用 `encoding/xml` 结构体 + 通用 `soapEnvelope`、动态 Body 用 `xml.RawMessage`；所有响应字段按标准 EWS 命名空间 `http://schemas.microsoft.com/exchange/services/2006/types` 和 `.../messages`；时间格式 RFC3339（UTC）。Run: `go test ./internal/ews -race && go vet ./internal/ews`；Expected: PASS。`git add internal/ews && git commit -m "Add EWS SOAP server, auth and read operations"`。
 
 ---
 
 ### Task 13: EWS 写操作、同步游标与 GetEvents 流式订阅
 
 **Files:**
-- Modify: `internal/protocol/ews/*`（新增或扩展 `sync.go`, `subscriptions.go`, `write.go`, `stream.go`, `ews_sync_test.go`）
+- Modify: `internal/ews/*`（新增或扩展 `sync.go`, `subscriptions.go`, `write.go`, `stream.go`, `ews_sync_test.go`）
 
 **Interfaces:**
 - `SyncFolderHierarchy`：请求 `FolderIds` + `SyncState`（可空）→ 返回 `Changes`（Create/Update/Delete Folder 项）与新的 `SyncState`（base64url 编码 journal seq + 必要信息）；首次无状态返回当前全部文件夹 Create；后续返回 seq 之后的文件夹事件；无效/过期 SyncState 返回 `ErrorInvalidSyncStateData`。
@@ -684,18 +684,18 @@ XML 用 `encoding/xml` 结构体 + 通用 `soapEnvelope`、动态 Body 用 `xml.
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./internal/protocol/ews`；Expected: FAIL。
+Run: `go test ./internal/ews`；Expected: FAIL。
 
 - [ ] **Step 3: 实现并提交**
 
-Run: `go test ./internal/protocol/ews -race -v && go vet ./internal/protocol/ews`；Expected: PASS。`git add internal/protocol/ews && git commit -m "Implement EWS sync, writes and streaming events"`。
+Run: `go test ./internal/ews -race -v && go vet ./internal/ews`；Expected: PASS。`git add internal/ews && git commit -m "Implement EWS sync, writes and streaming events"`。
 
 ---
 
 ### Task 14: Graph 基础：HTTP/OData、令牌端点、文件夹/邮件/附件读取与 batch
 
 **Files:**
-- Create: `internal/protocol/graph/server.go`, `auth.go`, `token.go`, `errors.go`, `odata.go`, `resources.go`, `folders.go`, `messages.go`, `attachments.go`, `batch.go`, `graph_test.go`
+- Create: `internal/graph/server.go`, `auth.go`, `token.go`, `errors.go`, `odata.go`, `resources.go`, `folders.go`, `messages.go`, `attachments.go`, `batch.go`, `graph_test.go`
 
 **Interfaces:**
 ```go
@@ -729,18 +729,18 @@ func (s *Server) Handler() http.Handler
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./internal/protocol/graph`；Expected: FAIL。
+Run: `go test ./internal/graph`；Expected: FAIL。
 
 - [ ] **Step 3: 实现并提交**
 
-Run: `go test ./internal/protocol/graph -race && go vet ./internal/protocol/graph`；Expected: PASS。`git add internal/protocol/graph && git commit -m "Add Graph v1.0 read API, OAuth token endpoint and batch"`。
+Run: `go test ./internal/graph -race && go vet ./internal/graph`；Expected: PASS。`git add internal/graph && git commit -m "Add Graph v1.0 read API, OAuth token endpoint and batch"`。
 
 ---
 
 ### Task 15: Graph delta、写操作与跨协议状态一致
 
 **Files:**
-- Modify: `internal/protocol/graph/*`；Create `delta.go`, `write.go`, `graph_delta_test.go`
+- Modify: `internal/graph/*`；Create `delta.go`, `write.go`, `graph_delta_test.go`
 
 **Interfaces:**
 - `GET /mailFolders/{id}/messages/delta`、`GET /messages/delta`：首次无 `$deltatoken`/`$skiptoken`：返回当前文件夹/所有邮件的初始集合（分页 `@odata.nextLink`，最后 `@odata.deltaLink` 含 base64url JSON `{"seq": <Journal.CurrentSeq()>, "folder":"<folderID 或空>"}` 的 `$deltatoken`）；带 `$deltatoken`：解析校验 `Journal.Since(seq)`；若 `ok=false` → HTTP 410 `{"error":{"code":"SyncStateNotFound",...}}`；若 ok，将 `MailAdded`/`MailUpdated`/`MailMoved`/`MailRemoved` 映射为当前文件夹范围的 item 或 `{"id":"<messageID>","@removed":{"reason":"deleted"}}`；`MailMoved` 对离开的 folder 输出 removed、对进入的 folder 如果匹配查询范围输出新 item（在 `/messages/delta` 全范围则输出新 item 或 removed? 规定：move 在源 folder delta 输出旧 id removed + 新 folder item? 简化：在指定 folder delta：源 folder 输出 old removed，目标 folder 输出 new item；全用户 delta：输出新 item，old id 不再需要或输出 removed old id? 规格说 Graph delta 使用 `@removed`；测试按我们定义断言）；支持 `$deltatoken` 与 `$top` 分页（`nextLink` 带 `$skiptoken` 续页，最终 `deltaLink` 带 `$deltatoken`）；`$skiptoken` 编码 `{seq, offset, folder}`；`$filter` 可与 delta 组合（按查询过滤变更项? Graph 对 delta filter 有限制；本实现支持对返回 item 应用 filter? 测试基本不含 filter+delta 或支持过滤当前消息）；非法/过期 token 410；delta 与 `$skip` 组合 400 InvalidRequest。
@@ -758,11 +758,11 @@ Run: `go test ./internal/protocol/graph -race && go vet ./internal/protocol/grap
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `go test ./internal/protocol/graph`；Expected: FAIL。
+Run: `go test ./internal/graph`；Expected: FAIL。
 
 - [ ] **Step 3: 实现并提交**
 
-Run: `go test ./internal/protocol/graph -race -v && go vet ./internal/protocol/graph`；Expected: PASS。`git add internal/protocol/graph && git commit -m "Implement Graph delta, message writes and move/delete"`。
+Run: `go test ./internal/graph -race -v && go vet ./internal/graph`；Expected: PASS。`git add internal/graph && git commit -m "Implement Graph delta, message writes and move/delete"`。
 
 ---
 
@@ -770,8 +770,8 @@ Run: `go test ./internal/protocol/graph -race -v && go vet ./internal/protocol/g
 
 **Files:**
 - Create: `internal/server/server.go`, `admin.go`, `server_test.go`
-- Modify: `cmd/mail-chaos/main.go`, `cmd/mail-chaos/main_test.go`
-- Create: `cmd/mail-chaos/serve.go` 或在 main 中实现；`config.example.yaml`
+- Modify: `main.go`, `main_test.go`
+- Create: `serve.go` 或在 main 中实现；`config.example.yaml`
 
 **Interfaces:**
 ```go
@@ -783,7 +783,7 @@ func (s *Server) Start(ctx context.Context) (Endpoints, error) // 绑定所有�
 func (s *Server) Shutdown(ctx context.Context) error // 优雅关闭，清理挂起连接与 scheduler
 func (s *Server) Run(ctx context.Context) error // Start + 等 ctx.Done 或运行错误 + Shutdown(WithTimeout(cfg.ShutdownTimeout))
 ```
-- `cmd/mail-chaos`：
+- 根 package main（`main.go` / `cli.go`）：
   - 解析全局 `-log-level`、`-log-format`，子命令 `serve`（默认无参即 serve）、`validate`、`profile -user <email>`、`version`；各命令支持 `-config`（默认 `config.yaml`）。未知 flag/用法错误 -> stderr + exit 2；配置加载/校验失败 -> stderr 全部 problems + exit 2；`validate` 成功 stdout 打印配置摘要（日志级别/格式、各协议监听地址、domain 数量、TLS mode，绝不打印 password/token）exit 0；`profile -user` 用规范化邮箱域名调 `cfgStore.ProfileFor` 输出 YAML（`yaml.Marshal`）exit 0，缺 `-user`/非法邮箱 exit 2；`serve` 按配置设置 slog（text/json、level、stderr），覆盖全局 flag；启动日志打印配置路径、监听地址、TLS 指纹、关键默认摘要，不打印 secrets；收到 SIGINT/SIGTERM 取消 ctx 并 `Shutdown`；运行错误 exit 1。
   - `Run` 在测试中可注入信号? 用 `signal.NotifyContext`；测试可跑子进程或测试 `server` 包直接。为可测试性，把 `serve` 实现成 `runServe(ctx, args, stdout, stderr, signalCtx)` 或测试 `validate/profile/version` 和 `server` 包生命周期。
 - Server.Start：
@@ -797,22 +797,22 @@ func (s *Server) Run(ctx context.Context) error // Start + 等 ctx.Done 或运�
 
 - [ ] **Step 1: 写测试（先失败）**
 
-按上面测试名写 `server_test.go` 与扩展 `main_test.go`，先运行 `go test ./internal/server ./cmd/mail-chaos` 确认 FAIL。
+按上面测试名写 `server_test.go` 与扩展 `main_test.go`，先运行 `go test ./internal/server .` 确认 FAIL。
 
 - [ ] **Step 2: 实现 server 与 CLI**
 
-实现 `internal/server`、`cmd/mail-chaos` 接线、`config.example.yaml`（完整示例匹配 spec 5.2 的可运行值，TLS auto 或 off? 示例用 spec 5.2 原样：auto、password 空、初始 bucket 等；`make build` 可跑）。更新 README 用法与配置摘要、spec 链接，文档说明差异/例子。
+实现 `internal/server`、根目录 CLI 接线、`config.example.yaml`（完整示例匹配 spec 5.2 的可运行值，TLS auto 或 off? 示例用 spec 5.2 原样：auto、password 空、初始 bucket 等；`make build` 可跑）。更新 README 用法与配置摘要、spec 链接，文档说明差异/例子。
 
 - [ ] **Step 3: 运行测试并提交**
 
-Run: `go test ./internal/server ./cmd/mail-chaos -race -v && go vet ./...`；Expected: PASS。`git add internal/server cmd/mail-chaos config.example.yaml README.md && git commit -m "Add server runtime, CLI commands, admin port and hot reload"`。
+Run: `go test ./internal/server . -race -v && go vet ./...`；Expected: PASS。`git add internal/server main.go main_test.go cli.go config.example.yaml README.md && git commit -m "Add server runtime, CLI commands, admin port and hot reload"`。
 
 ---
 
 ### Task 17: 跨协议一致性、故障矩阵集成、性能门禁与收尾
 
 **Files:**
-- Create: `internal/server/integration_test.go`, `internal/server/fault_matrix_test.go`, `internal/core/messagegen/memory_test.go`, `internal/core/mailbox/memory_test.go`
+- Create: `internal/server/integration_test.go`, `internal/server/fault_matrix_test.go`, `internal/messagegen/memory_test.go`, `internal/mailbox/memory_test.go`
 - Modify: `README.md`（最终用法/示例/限制）, `docs/superpowers/specs/2026-12-22-email-mock-server-design.md`（仅当实现发现细节偏差时同步，不改范围）
 
 **Interfaces:**
@@ -859,7 +859,7 @@ go vet ./...
 go list -m all | grep -i 'ksogit\|kingsoft' && exit 1 || true
 go test ./... -run 'TestCrossProtocolConsistency|TestTLSProtocols|TestFaultMatrixAcrossProtocols|TestStreamingReadMemoryBounded' -v
 ```
-Expected: 全绿；无私有依赖；`go test ./internal/core/messagegen -run TestStreamingReadMemoryBounded` 通过；`go test ./internal/core/mailbox -run TestInitialMailboxSparseMemory` 通过。若测试失败按 systematic-debugging 修正实现而非放宽 spec。`git add -A && git commit -m "Add cross-protocol, fault-matrix and memory integration tests"`。最后更新 README（CLI 示例、协议与认证矩阵摘要、配置字段说明、限制与非目标）并检查 `git status` 干净；本地提交即可，不自动 push。
+Expected: 全绿；无私有依赖；`go test ./internal/messagegen -run TestStreamingReadMemoryBounded` 通过；`go test ./internal/mailbox -run TestInitialMailboxSparseMemory` 通过。若测试失败按 systematic-debugging 修正实现而非放宽 spec。`git add -A && git commit -m "Add cross-protocol, fault-matrix and memory integration tests"`。最后更新 README（CLI 示例、协议与认证矩阵摘要、配置字段说明、限制与非目标）并检查 `git status` 干净；本地提交即可，不自动 push。
 
 ---
 
@@ -881,7 +881,7 @@ func (p *Proc) Signal(t testing.TB, sig os.Signal) int // 发送信号并等待�
 func WaitFor(t testing.TB, timeout time.Duration, cond func() bool) // 轮询（10ms 间隔）直到 true 或 fatal
 func FreePort(t testing.TB) int // 分配后关闭的空闲 TCP 端口，或配置用 127.0.0.1:0 后从 admin/日志/端点读取实际端口
 ```
-- 独立客户端（只用标准库 + `go-imap/v2/imapclient`，不 import `internal/protocol`）：
+- 独立客户端（只用标准库 + `go-imap/v2/imapclient`，不 import `internal/` 协议包）：
   - IMAP: `DialIMAP(addr string) (*imapclient.Client, error)`、`DialIMAPTLS(...)`、`DialIMAPStartTLS(...)`。
   - EWS: `EWSClient{BaseURL, Username, Password, Bearer string}` 方法 `Do(ctx, bodyXML string) (status int, respBody []byte, err error)` + 独立 XML 模板（SOAP1.1/1.2）和 `NTLM` 握手 helper。
   - Graph: `GraphClient{BaseURL, Token string}` 方法 `Get/Post/Patch/Delete` 返回 status/body/headers，helpers 解析 JSON map 而不依赖服务端 DTO。
@@ -914,7 +914,7 @@ test-e2e: build
 test-e2e-race: build-race
 	go test -tags=e2e ./tests/e2e -v -timeout 10m # MAIL_CHAOS_BIN=./mail-chaos-race
 ```
-（`build-race` 用 `go build -race -o mail-chaos-race ./cmd/mail-chaos`，加入 `.gitignore`。）
+（`build-race` 用 `go build -race -o mail-chaos-race .`，加入 `.gitignore`。）
 
 - [ ] **Step 4: 运行 E2E 并提交**
 
@@ -925,7 +925,7 @@ Run: `make test-e2e`；Expected: 全部 E2E 通过（若环境网络/进程限�
 ### Task 19: 扩展故障 E2E、模糊测试、负面/资源边界与质量门禁
 
 **Files:**
-- Create: `tests/e2e/fault_matrix_test.go`, `tests/e2e/observability_edge_test.go`（或合并到已有 e2e 文件）、`internal/core/messagegen/fuzz_test.go`、`internal/protocol/graph/fuzz_test.go`、`internal/protocol/ews/fuzz_test.go`、`internal/protocol/imap/fuzz_test.go`、`internal/server/negative_test.go`、`docs/testing.md`
+- Create: `tests/e2e/fault_matrix_test.go`, `tests/e2e/observability_edge_test.go`（或合并到已有 e2e 文件）、`internal/messagegen/fuzz_test.go`、`internal/graph/fuzz_test.go`、`internal/ews/fuzz_test.go`、`internal/imap/fuzz_test.go`、`internal/server/negative_test.go`、`docs/testing.md`
 - Modify: `Makefile`（`test-fuzz`、`test-bench`、`coverage`、`check` targets）、`README.md`（测试说明与人工真实客户端 smoke 清单）
 
 **Interfaces:**
@@ -971,7 +971,7 @@ Run:
 make test
 make test-e2e
 go test ./... -run '^$' # 可选快速编译
-go test ./internal/core/messagegen ./internal/protocol/graph ./internal/protocol/ews ./internal/protocol/imap -run 'Fuzz' -count=1
+go test ./internal/messagegen ./internal/graph ./internal/ews ./internal/imap -run 'Fuzz' -count=1
 make check
 ```
 Expected: 全部通过；`make check` 中 `go list -m all` 不含 `ksogit`/私有仓库；`go vet ./...` 无输出；race 无竞态；E2E 无跳过核心用例。若某时间阈值在 CI 抖动，只允许按 test design 的“留足余量/轮询截止”调整阈值，不得删断言或改成固定 sleep。`git add -A && git commit -m "Expand fault E2E, fuzz and quality gates"`。最终检查 `git status` 干净；本地提交即可，不自动 push。

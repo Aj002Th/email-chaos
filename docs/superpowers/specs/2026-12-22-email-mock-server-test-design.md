@@ -29,7 +29,7 @@ make coverage                         # 覆盖率报告（不依赖外网）
 
 目录约定：
 
-- `internal/config`, `internal/tlsutil`, `internal/metrics`, `internal/fault`, `internal/changes`, `internal/core/messagegen`, `internal/core/mailbox`, `internal/core/identity`, `internal/core/scheduler` 及 `internal/protocol/{imap,ews,graph}` 各包内 `*_test.go` + `testdata/`（协议/夹具类包）。
+- `internal/config`, `internal/tlsutil`, `internal/metrics`, `internal/fault`, `internal/changes`, `internal/messagegen`, `internal/mailbox`, `internal/identity`, `internal/scheduler` 及 `internal/{imap,ews,graph}` 各包内 `*_test.go` + `testdata/`（协议/夹具类包）。
 - `tests/e2e/`：**独立的 `e2e` build tag 测试模块目录**，包含：
   - `harness_test.go`：编译二进制、临时配置、端口分配、子进程启动/就绪等待/日志捕获/清理。
   - `client_imap.go` / `client_ews.go` / `client_graph.go` / `client_admin.go`：只依赖标准库、`go-imap/v2/imapclient` 和测试内 XML/JSON 结构的独立客户端。
@@ -59,7 +59,7 @@ make coverage                         # 覆盖率报告（不依赖外网）
 - 订阅者：广播；慢消费者 buffer 满时 Append 不阻塞并丢弃；cancel 后 channel 关闭且幂等；并发 Append/Subscribe/cancel 在 `-race` 下无 panic/数据竞争。
 - 多用户 Journal 互不干扰。
 
-### 3.4 messagegen（`internal/core/messagegen`）
+### 3.4 messagegen（`internal/messagegen`）
 
 - 确定性：同 Spec 两次生成逐字节一致；不同 MessageSeed/UserSeed/Size/Date 产生差异（可断言至少某字段/字节不同）。
 - 精确大小：`Size` 覆盖 `1, 2, 50, 128, 512, 1024, 4096, 65536, 1<<20` + 多 seed；总长度严格等于 Size；极小尺寸回退仍精确。
@@ -68,7 +68,7 @@ make coverage                         # 覆盖率报告（不依赖外网）
 - `ParseRaw`：对 Generate 的全部三种变体以及手工构造的异常/无头 MIME 夹具做 roundtrip；`ReadAt`/结构/附件/预览一致；空输入定义错误；无效边界不 panic。
 - Fuzz 种子：`FuzzParseRaw`（任意字节不 panic、崩溃且解析失败返回 error）、`FuzzReadAt`（生成消息后随机 offset/length 不 panic、返回长度正确）。
 
-### 3.5 mailbox（`internal/core/mailbox`）
+### 3.5 mailbox（`internal/mailbox`）
 
 - 用户/标准文件夹创建、邮箱规范化、标准文件夹 5 个和跨协议映射所需元数据；`GetOrCreate` 幂等。
 - 初始邮件：固定 bucket min=max 与 size 范围、seed 确定性（两个相同 config 的新 store 同用户初始 UID/日期/大小/Envelope 一致）；日期在 730 天内且按 UID 单调不减；大小在配置范围；`Iterate` 按 UID 升序；初始邮件稀疏存储（`len(appended)==0`, `len(overrides)==0`，20000 封不分配逐封元数据/不触发大内存增长）；`obs` 指标增量。
@@ -78,14 +78,14 @@ make coverage                         # 覆盖率报告（不依赖外网）
 - 并发：多个 goroutine 同时 Append/SetFlags/Move/Iterate 与 Journal 读取，`-race` 下最终状态一致、无丢失更新、事件 Seq 无重复。
 - Profile 热加载：修改 cfg.Store 当前配置后用户 `Profile()` 与 Journal limit 立即反映。
 
-### 3.6 identity（`internal/core/identity`）
+### 3.6 identity（`internal/identity`）
 
 - 共用密码：配置空/非空、错误密码、常量时间校验（行为）；用户名规范化、空用户名拒绝。
 - 静态 bearer token：有效/未知、usernameHint 匹配（大小写不敏感）与不匹配拒绝、热加载新增/删除 token。
 - OAuth：`client_credentials`（正确/错误 client id/secret）、`password`（正确/错密码、发 access+refresh）、`refresh_token`（有效/未知/重复使用策略按实现）、未知 grant；`expires_in` 与 TTL 一致；fake clock 推进过期后拒绝；配置热加载 `token_ttl`/clients 生效。
 - NTLMv2：测试内独立构造 Type1/Type2/Type3（MD4/HMAC-MD5）验证成功身份（`user@domain`、无 `@` 拼接、提交用户名大小写规范化）；错密码/篡改 NTProof/篡改 blob/截断消息/NTLMv1 拒绝；`auth.password=""` 时接受格式合法的任意 Type3 并提取用户名；类型错误消息拒绝；并发/重复使用状态安全。
 
-### 3.7 scheduler（`internal/core/scheduler`）
+### 3.7 scheduler（`internal/scheduler`）
 
 - `EffectiveRate`：rate=0、active=0、active<min_virtual_users、active>=min_virtual_users 的公式值。
 - 活跃用户：同用户多 Acquire 去重（计数/释放一次只减一次、release 幂等）、跨域名独立、取消后不产生新邮件。
@@ -118,7 +118,7 @@ make coverage                         # 覆盖率报告（不依赖外网）
 
 ### 4.2 EWS
 
-夹具放在 `internal/protocol/ews/testdata/*.xml`：真实形态 SOAP 1.1/1.2 请求（含微软命名空间、`SOAPAction` 或 body action、`RequestServerVersion`）。
+夹具放在 `internal/ews/testdata/*.xml`：真实形态 SOAP 1.1/1.2 请求（含微软命名空间、`SOAPAction` 或 body action、`RequestServerVersion`）。
 
 - 传输/版本：SOAP 1.1 与 1.2 响应 Content-Type 与 namespace 正确；`ServerVersionInfo` 随配置 `Exchange2010/2013/2016/2019`（含热加载）变化；路径不匹配 404；请求大小上限 413；未知 action/SOAP 格式错误返回 SOAP Fault。
 - 认证矩阵：Basic 正确/错误/缺失；Bearer 静态与 OAuth；NTLMv2 原始握手（Type1→Type2 401→Type3 200，持久连接复用身份，错误签名拒绝，NTLMv1 拒绝）；无认证 401 带 `WWW-Authenticate`。
@@ -188,9 +188,9 @@ make coverage                         # 覆盖率报告（不依赖外网）
 
 - `make test`：`go test ./... -race`（单元 + 协议 + 进程内跨协议/故障/内存；不跑 E2E）。
 - `make test-e2e`：`go test -tags=e2e ./tests/e2e -v`（先构建二进制）。
-- `make test-e2e-race`：`go build -race -o tmp/mail-chaos-race ./cmd/mail-chaos` 后以环境变量指向该二进制跑 E2E 核心用例。
+- `make test-e2e-race`：`go build -race -o tmp/mail-chaos-race .` 后以环境变量指向该二进制跑 E2E 核心用例。
 - `make test-fuzz`：对 4 个 fuzz target 各跑短时间（例如 15s）后退出非零失败。
-- `make test-bench`：`go test ./internal/core/messagegen ./internal/core/mailbox ./internal/protocol/... -bench . -benchmem -run '^$'` + 内存断言测试。
+- `make test-bench`：`go test ./internal/messagegen ./internal/mailbox ./internal/... -bench . -benchmem -run '^$'` + 内存断言测试。
 - `make coverage`：`go test ./... -coverprofile=coverage.out` 并打印每包覆盖率；目标参考：config/tlsutil/metrics/fault/changes/messagegen/mailbox/identity/scheduler ≥85% 语句，协议包 ≥80%，E2E 覆盖跨进程路径；不把覆盖率数字作为唯一门禁，缺口由 review 检查。
 - `make check`：`go test ./... -race && go vet ./... && make test-e2e && go list -m all` 并检查输出不含 `ksogit`/私有模块。
 - 不稳定处理：若测试失败，按 systematic-debugging 找根因并修正实现/夹具，不放宽容忍随机序列或依赖固定 sleep；确定性测试不可通过重试掩盖。
