@@ -38,20 +38,22 @@
 ### 2.2 目录划分
 
 ```
-cmd/mail-chaos/               # CLI 入口：serve / validate / profile / version
+.                             # 根 package main：CLI 入口 serve / validate / profile / version
 internal/config/              # YAML schema、默认值、深层合并、校验、热加载 Store
-internal/                # 协议无关邮箱内核
-  identity/                   # 用户自动创建、密码/Bearer token 解析与签发
-  mailbox/                    # 用户、文件夹、邮件元数据、标记、移动/复制/删除、搜索分页
-  changes/                    # 变更日志、订阅中心（供 IMAP IDLE / EWS 流式 / Graph delta）
-  messagegen/                 # 确定性 RFC5322+MIME 生成器（按需流式读取）
-  scheduler/                  # new_mail 生成器（按域名/用户速率、突发）
+internal/identity/            # 用户自动创建、密码/Bearer token 解析与签发、NTLMv2
+internal/mailbox/             # 用户、文件夹、邮件元数据、标记、移动/复制/删除、搜索分页
+internal/changes/             # 变更日志、订阅中心（供 IMAP IDLE / EWS 流式 / Graph delta）
+internal/messagegen/          # 确定性 RFC5322+MIME 生成器（按需流式读取）
+internal/scheduler/           # new_mail 生成器（按域名/用户速率、突发）
 internal/fault/               # 故障策略求值、概率/延迟、连接包装、限速 writer、协议错误映射辅助
-internal/imap/       # go-imap/v2 imapserver Session 实现
-internal/ews/        # SOAP 1.1/1.2 服务端、认证、Exchange 操作与流式事件
-internal/graph/      # Microsoft Graph mail v1.0 风格 REST、OData 查询、delta、batch
+internal/imap/                # go-imap/v2 imapserver Session 实现
+internal/ews/                 # SOAP 1.1/1.2 服务端、认证、Exchange 操作与流式事件
+internal/graph/               # Microsoft Graph mail v1.0 风格 REST、OData 查询、delta、batch
 internal/server/              # 监听器生命周期、热加载、优雅关闭、可选管理端口
 internal/tlsutil/             # 自签证书生成、加载、SHA-256 指纹输出
+internal/metrics/             # 共享 Prometheus 指标计数器
+third_party/go-imap/          # 本地最小补丁 fork（支持 ID 命令）
+tests/e2e/                    # 黑盒 E2E（独立客户端，仅网络访问）
 ```
 
 ### 2.3 依赖选型
