@@ -1,26 +1,10 @@
-# Superpowers workflow. Specs, plans, and the local ledger are not part of the tool.
-.superpowers/
-docs/superpowers/
-
-# Local config. config.example.json stays tracked: it has an empty password.
-config.json
-config.local.json
-*.local.json
-
-# Secrets
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-
-# Go build output
-/imap-chaos
-*.exe
+# Build output
+/mail-chaos
+/mail-chaos-race
 *.test
 *.out
 
-# Coverage and CPU profiles
+# Coverage and profiles
 *.coverprofile
 coverage.out
 coverage.html
@@ -28,11 +12,18 @@ coverage.html
 cpu.out
 mem.out
 
-# Go workspace files, which are local to one machine
+# Local config and secrets
+config.yaml
+*.local.yaml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Go workspace files (local to one machine)
 go.work
 go.work.sum
-
-# Vendor directory, if a dependency is ever vendored by hand
 vendor/
 
 # Editor and OS junk

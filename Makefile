@@ -1,15 +1,22 @@
-BINARY := imap-chaos
+GO ?= go
+BIN := mail-chaos
+GOENV := CGO_ENABLED=0
 
-.PHONY: build test run clean
+.PHONY: all build test vet race clean
+
+all: build
 
 build:
-	go build -o $(BINARY) .
+	$(GOENV) $(GO) build -o $(BIN) ./cmd/mail-chaos
 
 test:
-	go test ./...
+	$(GO) test ./...
 
-run: build
-	./$(BINARY) -config config.json
+vet:
+	$(GO) vet ./...
+
+race:
+	$(GO) test -race ./...
 
 clean:
-	rm -f $(BINARY)
+	rm -f $(BIN) $(BIN)-race coverage.out
