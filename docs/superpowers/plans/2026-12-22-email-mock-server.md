@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-22-email-mock-server-design.md`
 
+**Test Design:** `docs/superpowers/specs/2026-12-22-email-mock-server-test-design.md`（测试分层、矩阵、夹具、E2E 场景与质量门禁，所有 task 的测试须符合此文档）
+
 ## Global Constraints
 
 - 模块名 `mail-chaos`，可执行文件 `mail-chaos`，入口 `cmd/mail-chaos/`。
@@ -21,6 +23,18 @@
 - CLI 日志不得输出密码与令牌原文；TLS `auto` 启动日志打印 SHA-256 指纹。
 - 每个 task 完成后必须通过该 task 的测试与 `go test ./...` 再提交；提交信息用英文短句。
 - 目录以 spec 第 2.2 节为准，另增加 `internal/metrics/` 共享计数器和 `third_party/go-imap/` 本地补丁 fork。
+
+## Test Architecture
+
+完整测试设计见 `docs/superpowers/specs/2026-12-22-email-mock-server-test-design.md`；本计划中每个 task 的测试步骤是它的可执行子集，Task 18/19 补齐黑盒 E2E 与测试基础设施。
+
+- **单元测试**：各包 `*_test.go` 表驱动/性质测试；覆盖配置每个校验规则、messagegen 精确大小与随机访问、邮箱 UID/稀疏存储/并发、身份/令牌/NTLMv2、调度器、fault、changes、tlsutil、metrics；测试只对 0/1 概率断言，注入确定性时钟/RNG；`-race`。
+- **协议契约测试**：进程内真实 TCP/HTTP listener；IMAP 用 `go-imap/v2/imapclient` + 原始 TCP 脚本；EWS 用 `testdata/*.xml` 真实形态 SOAP 夹具（SOAP1.1/1.2、Basic/NTLM/Bearer、所有操作/错误/同步/流式）；Graph 用独立 HTTP client 验证每个端点、OData 查询、delta、batch、OAuth、错误体；协议测试不复用服务端编解码器解析响应。
+- **跨协议集成测试**：同一封邮件三协议读到的 MIME 字节与大小一致；flags/移动/复制/删除/文件夹 CRUD 三协议状态即时一致；三路事件（IDLE/GetEvents/delta）均收到新邮件；并发下无竞态。
+- **黑盒 E2E（Task 18，`//go:build e2e`）**：编译并启动真实 `mail-chaos serve` 子进程；写临时 YAML 配置，轮询就绪，独立客户端通过 TCP/HTTP 访问；覆盖三协议 smoke、CLI 退出码、认证/TLS 矩阵、跨协议生命周期、同步事件、热加载、优雅关闭、故障矩阵、管理端口/日志脱敏、并发客户端。
+- **测试基础设施（Task 18/19）**：`tests/e2e` 独立 harness + clients，`internal/testutil` 公共夹具（临时配置、等待轮询、原始 TCP、TLS、golden）；fake clock/RNG 只在需要确定性处注入；E2E 只通过配置和网络驱动，不 import 协议实现。
+- **负面与模糊（Task 19）**：`FuzzMessagegenParseRaw`、`FuzzGraphFilter`、`FuzzEWSSOAPAction`、`FuzzIMAPCommand` 种子语料随 `go test ./...` 运行；资源上限/畸形请求/附件名注入/订阅清理/goroutine 泄漏测试。
+- **门禁**：`make test`（`go test ./... -race`）、`make test-e2e`、`make test-fuzz`、`make test-bench`、`make coverage`、`make check`（含 `go vet` 与私有依赖扫描）；时间断言留余量、轮询带截止、禁止 sleep 掩盖 flake。
 
 ## Review Focus
 
@@ -848,14 +862,129 @@ Expected: 全绿；无私有依赖；`go test ./internal/core/messagegen -run Te
 
 ---
 
+### Task 18: 黑盒 E2E 测试基础设施与全链路场景
+
+**Files:**
+- Create: `internal/testutil/testutil.go`（生产 package 中仅 `_test.go` 或单独测试工具包；不要被 `cmd` 引用）、`internal/testutil/fakes.go`（可选 fake clock helper）、`tests/e2e/harness_test.go`、`tests/e2e/clients_test.go`、`tests/e2e/smoke_test.go`、`tests/e2e/auth_tls_test.go`、`tests/e2e/cross_protocol_test.go`
+- Modify: `Makefile`（增加 `test-e2e`、`test-e2e-race` targets）；`docs/superpowers/specs/2026-12-22-email-mock-server-test-design.md` 如实现发现需补充细节
+- Test files: `//go:build e2e` 仅用于 `tests/e2e/*_test.go`
+
+**Interfaces:**
+- E2E harness（只在 `tests/e2e` 内使用）：
+```go
+type Proc struct { Cmd *exec.Cmd; Stdout, Stderr *bytes.Buffer; Addr Endpoints }
+type Endpoints struct { IMAP, IMAPImplicitTLS, EWS, Graph, Admin string }
+func BuildBinary(t testing.TB) string // 构建一次缓存，支持 MAIL_CHAOS_BIN 环境变量指向 -race 二进制
+func StartProc(t testing.TB, yaml string, env ...string) *Proc // 写临时配置、启动 serve、轮询就绪、t.Cleanup 清理
+func (p *Proc) Signal(t testing.TB, sig os.Signal) int // 发送信号并等待退出，返回退出码
+func WaitFor(t testing.TB, timeout time.Duration, cond func() bool) // 轮询（10ms 间隔）直到 true 或 fatal
+func FreePort(t testing.TB) int // 分配后关闭的空闲 TCP 端口，或配置用 127.0.0.1:0 后从 admin/日志/端点读取实际端口
+```
+- 独立客户端（只用标准库 + `go-imap/v2/imapclient`，不 import `internal/protocol`）：
+  - IMAP: `DialIMAP(addr string) (*imapclient.Client, error)`、`DialIMAPTLS(...)`、`DialIMAPStartTLS(...)`。
+  - EWS: `EWSClient{BaseURL, Username, Password, Bearer string}` 方法 `Do(ctx, bodyXML string) (status int, respBody []byte, err error)` + 独立 XML 模板（SOAP1.1/1.2）和 `NTLM` 握手 helper。
+  - Graph: `GraphClient{BaseURL, Token string}` 方法 `Get/Post/Patch/Delete` 返回 status/body/headers，helpers 解析 JSON map 而不依赖服务端 DTO。
+  - Admin: `AdminClient` GET `/healthz`、`/metrics`、`/debug/config/effective?domain=`。
+- 测试配置构造 helper：`baseE2EConfig(t, opts)` 生成合法 YAML（三协议 + admin 监听 `127.0.0.1:0`、TLS 模式可指定、`auth.password`、静态 token、`initial_mail` 固定、`new_mail.rate=0`、`shutdown_timeout`），写临时文件。
+
+- [ ] **Step 1: 写 harness/client 与 smoke/E2E 测试（先失败）**
+
+实现上述 harness 和独立客户端，先写核心场景（后续 Task 19 扩展）：
+- `TestE2ESmokeAllProtocols`：`StartProc` 带三协议+admin 配置（TLS off 与 TLS auto 各一个子测试）；等待 `/healthz` 200 `ok`；IMAP LOGIN、EWS Basic 请求（`GetFolder` Inbox）、Graph Bearer `/me` 与 `/mailFolders` 均成功；读取同一封初始邮件的原始 MIME（IMAP `BODY.PEEK[]`、EWS `GetItem IncludeMimeContent`、Graph `$value`）断言字节/大小一致；进程 stderr/stdout 无 `panic:`；停机后端口关闭。
+- `TestE2ECLIAgreement`：用 `exec.Command(bin, ...)` 直接跑 `version`（0 且含 mail-chaos）、`validate -config bad.yaml`（退出 2，stderr 含多个字段路径）、`validate -config good.yaml`（0 且 stdout 无 password/token 值）、`profile -user alice@example.com`（0 且输出合法 YAML 含合并 Profile）、未知命令/缺 flag（2）、`serve -config bad.yaml`（2 且未监听）。
+- `TestE2EAuthTLSMatrix`：子测试覆盖 IMAP 明文 LOGIN/PLAIN/XOAUTH2/STARTTLS/隐式 TLS；EWS Basic/Bearer/NTLMv2（用独立 NTLM Type1/Type3 构造 helper 生成真实握手）；Graph OAuth client_credentials/password/refresh 与静态 Bearer；错误密码/token 被拒；TLS auto 启动日志含 `sha256`/指纹但无密码/token；TLS files 用自签临时证书启动并握手成功（TLS client InsecureSkipVerify）。
+- `TestE2ECrossProtocolLifecycle`：IMAP STORE \Seen → Graph GET 消息 `isRead=true`、EWS GetItem `IsRead=true`；反向 EWS UpdateItem IsRead=false → IMAP FETCH flags/Graph false；IMAP MOVE/COPY/EXPUNGE、Graph PATCH/DELETE/move、EWS MoveItem/DeleteItem 后三协议列表一致性；Graph/IMAP/EWS 创建/重命名/删除自定义文件夹互见；附件邮件经三协议读取附件字节一致。
+- `TestE2ESyncAndEvents`：启动三协议，IMAP 连接 IDLE、EWS Subscribe+GetEvents 长连接（使用可取消 context/读 goroutine）、Graph 获取 deltaLink；通过另一协议 APPEND/Graph POST 创建新邮件；`WaitFor` 三路在 5s 内分别观察到 EXISTS/NewMailEvent/delta 新增项；随后取消/断开订阅，`WaitFor` server 指标/进程保持健康且无 panic；scheduler 场景用 rate=1000/min_virtual_users=1 启动并轮询 IMAP 新邮件出现（带 5s 截止，出错信息含 stderr）。
+- `TestE2EHotReload`：`StartProc` 后用文件替换写新 YAML（原子 rename 或写同文件并改 mtime）：profile `network.reset_rate` 0→1，已登录 IMAP 连接下一条 `LIST` 被断开/错误；auth 追加 bearer token 后 Graph 新 token 立即可用；写非法 YAML 后旧配置行为仍正常；改 `protocols.imap.listen_addr` 后旧端口仍可连且日志出现忽略启动期字段的 warn；等待重载用 `WaitFor` 轮询行为而非固定 sleep。
+- `TestE2EGracefulShutdown`：建立 IMAP IDLE 连接、一个限速大正文 Fetch、EWS GetEvents 流、Graph 限速下载；向进程发送 `SIGINT`/`SIGTERM`；断言在 `shutdown_timeout` + 余量内退出码 0，所有客户端连接在期限附近收到 EOF/错误，进程被回收；再起一次验证端口可复用。
+- `TestE2EAdminAndObservability`：`/healthz`、`/metrics` 包含约定指标并在操作后计数增加、`/debug/config/effective?domain=example.com` 返回合并 Profile YAML 且不含 password/token/secret 值；日志 `format=json` 为可解析 JSON lines、`level=debug/info/warn` 过滤生效、敏感值不出现在捕获输出；启动日志含各监听地址与 TLS 指纹（auto）。
+- `TestE2EConcurrentClients`：10 个并发客户端（IMAP/EWS/Graph 混合）重复读取/搜索/标记/移动，使用 `WaitFor`/sync.WaitGroup 等待成功；进程无 panic，最终 mailbox 查询状态一致；`MAIL_CHAOS_BIN` 指向 `-race` 构建时覆盖 `make test-e2e-race`。
+
+- [ ] **Step 2: 运行 E2E 测试确认失败**
+
+Run: `go test ./internal/testutil`（若有常规测试）和 `make test-e2e`；Expected: FAIL（初始无实现/二进制或接口缺失）。
+
+- [ ] **Step 3: 实现 harness、独立客户端与 Makefile targets**
+
+实现 `internal/testutil`（仅测试可用：写入/替换临时 config YAML、wait 轮询、FreePort、TLS 临时 cert、raw TCP 读取、golden 读取 helper；不引用协议包）；实现 `tests/e2e` 的编译缓存、进程管理、客户端与上述用例；Makefile 增加：
+```make
+test-e2e: build
+	go test -tags=e2e ./tests/e2e -v -timeout 5m
+test-e2e-race: build-race
+	go test -tags=e2e ./tests/e2e -v -timeout 10m # MAIL_CHAOS_BIN=./mail-chaos-race
+```
+（`build-race` 用 `go build -race -o mail-chaos-race ./cmd/mail-chaos`，加入 `.gitignore`。）
+
+- [ ] **Step 4: 运行 E2E 并提交**
+
+Run: `make test-e2e`；Expected: 全部 E2E 通过（若环境网络/进程限制导致无法跑，记录原因但不得跳过 smoke/cross-protocol 核心用例）。Run: `go test ./... -race && go vet ./...`；Expected: PASS。`git add internal/testutil tests/e2e Makefile .gitignore docs/superpowers && git commit -m "Add black-box E2E test harness and scenarios"`。
+
+---
+
+### Task 19: 扩展故障 E2E、模糊测试、负面/资源边界与质量门禁
+
+**Files:**
+- Create: `tests/e2e/fault_matrix_test.go`, `tests/e2e/observability_edge_test.go`（或合并到已有 e2e 文件）、`internal/core/messagegen/fuzz_test.go`、`internal/protocol/graph/fuzz_test.go`、`internal/protocol/ews/fuzz_test.go`、`internal/protocol/imap/fuzz_test.go`、`internal/server/negative_test.go`、`docs/testing.md`
+- Modify: `Makefile`（`test-fuzz`、`test-bench`、`coverage`、`check` targets）、`README.md`（测试说明与人工真实客户端 smoke 清单）
+
+**Interfaces:**
+- Fuzz targets：
+```go
+func FuzzMessagegenParseRaw(f *testing.F) // 种子: 空、最小、三变体邮件、乱码；不 panic，error 可为 nil 或错误
+func FuzzGraphFilter(f *testing.F) // 种子: 合法/非法 filter 字符串；调用 Graph filter parser（或经 Handler 针对 /messages?$filter=... 返回 400/200）
+func FuzzEWSSOAPAction(f *testing.F) // 种子: SOAP1.1/1.2 合法请求、截断 XML、未知 action、超深嵌套（限制）；Handler 不 panic
+func FuzzIMAPCommand(f *testing.F) // 种子: 原始 IMAP 命令/字面量边界/超长行；对回环服务发送后读响应，连接关闭/错误属正常，不 panic/不泄漏 goroutine
+```
+- 质量门禁 Make targets（按 test design doc 第 8 节）：
+```make
+test-fuzz: # 每个 target fuzz 15s，失败非零退出
+test-bench: # messagegen/mailbox/protocols 基准 + -benchmem
+coverage: # go test ./... -coverprofile=coverage.out; go tool cover -func=coverage.out | tail...
+check: test test-e2e vet 并扫描 go list -m all 不含私有域
+```
+
+- [ ] **Step 1: 写扩展 E2E 故障矩阵与边界/负面测试（先失败）**
+
+- `TestE2EFaultMatrix`（真实二进制，按 test design 第 6.2 节）：对 imap/ews/graph 分别运行子测试/配置 profile 0/1：
+  - `pre_auth_connect.reject_rate=1`：连接被关闭且读取 0 字节；`slow_greeting=60..60`：首字节时间下界 ≥50ms；`connect.reject_rate=1`：认证成功后连接终止（IMAP `* BYE`/关闭；EWS/Graph 连接中断/非成功响应）；`connect.slow_greeting=60..60`：成功响应延迟 ≥50ms。
+  - `command.delay_min_ms=max_ms=40`：单条认证后命令/请求耗时 ≥30ms；`command.error_rate=1`：IMAP tagged `NO [UNAVAILABLE] injected command error`、EWS `ErrorServerBusy`、Graph 429 `TooManyRequests` + `Retry-After: 1`。
+  - `network.reset_rate=1` / `network.close_rate=1` / 两者同时 1：IMAP 连接断开/EOF，EWS/Graph 请求连接中断无 200 响应，reset 优先（可用客户端看到 reset vs EOF 或日志/指标区分）。
+  - `body_transfer.bytes_per_sec=20000`：50KB 正文经三协议读取，总耗时下界 ≥1.5s，且字节/大小仍精确；`bytes_per_sec=0` 快速返回。
+  - `domains` 按域名覆盖：同一 server 同时配置 `a.test` profile reset=1、`b.test` 默认 0，用两个用户登录/请求验证只有 a.test 被注入；等待热加载改变 profile 后行为变化（轮询）。
+  - `initial_mail` bucket 固定 count/size、`new_mail` burst_probability=1 且 rate 高：三协议之一读取后验证数量/范围/突发 2..10（用轮询和上限，不依赖精确随机位置）。
+- `TestE2EResourceAndSecurityEdges`：IMAP APPEND 超上限返回 `NO [TOOBIG]`；EWS/Graph 请求 body 超过 8MB 返回 413/错误且连接可继续（或关闭后重连正常）；Graph `$top=1001`/batch 21/非法 JSON/非法 query 400 且不崩溃；请求头注入/超长 query 被拒绝或安全处理；关闭订阅/连接后重复请求压力下进程 RSS 不异常（可用多次循环+存活检查，不做脆弱 RSS 精确断言）。
+- `TestE2EFaultCleanup`：对 fault hang 连接发送 SIGTERM，进程在 `shutdown_timeout` 内退出且无残留子进程；对 EWS GetEvents/IMAP IDLE 断开后检查 `/metrics` active connections 归零（轮询）。
+
+- [ ] **Step 2: 运行新测试确认失败**
+
+Run: `make test-e2e`；Expected: FAIL（fault matrix/负面用例未实现或行为缺失）。
+
+- [ ] **Step 3: 实现 fuzz 种子与测试目标、负面边界、Makefile 与文档**
+
+为四个 fuzz target 加种子语料并保证 `go test ./...` 下种子用例通过；在 `internal/server/negative_test.go` 或协议包补资源上限/畸形请求测试；写 `docs/testing.md` 说明各层测试、如何跑 E2E/fuzz/bench、flaky 处理原则和人工真实客户端 smoke 步骤（Thunderbird/Outlook CLI/curl 示例，不作为自动门禁）。
+
+- [ ] **Step 4: 最终门禁运行与提交**
+
+Run:
+```sh
+make test
+make test-e2e
+go test ./... -run '^$' # 可选快速编译
+go test ./internal/core/messagegen ./internal/protocol/graph ./internal/protocol/ews ./internal/protocol/imap -run 'Fuzz' -count=1
+make check
+```
+Expected: 全部通过；`make check` 中 `go list -m all` 不含 `ksogit`/私有仓库；`go vet ./...` 无输出；race 无竞态；E2E 无跳过核心用例。若某时间阈值在 CI 抖动，只允许按 test design 的“留足余量/轮询截止”调整阈值，不得删断言或改成固定 sleep。`git add -A && git commit -m "Expand fault E2E, fuzz and quality gates"`。最终检查 `git status` 干净，必要时 `git push origin master`。
+
+---
+
 ## Self-Review Notes
 
-- Spec 1.1/1.2 目标与非目标：Task 1–17 覆盖；非目标不做日历/联系人/外部 SMTP/持久化。
-- Spec 2 架构与依赖：Task 1 go.mod、Task 10 local fork；`internal/metrics` 为共享计数器补充包。
+- Spec 1.1/1.2 目标与非目标：Task 1–19 覆盖；非目标不做日历/联系人/外部 SMTP/持久化。
+- Spec 2 架构与依赖：Task 1 go.mod、Task 10 local fork；`internal/metrics` 为共享计数器补充包，`internal/testutil` 仅测试辅助。
 - Spec 3 数据模型/生成/变更：Task 4 changes、Task 5 messagegen、Task 6 mailbox、Task 8 scheduler。
-- Spec 4 协议：Task 10–11 IMAP、Task 12–13 EWS、Task 14–15 Graph；TLS Task 3+16。
-- Spec 5 配置：Task 2（含 YAML schema、默认、合并、校验、热加载）。
-- Spec 6 故障注入：Task 9 原语 + Task 11/12/14/17 协议映射与矩阵。
-- Spec 7 CLI/管理/日志：Task 1 骨架 + Task 16。
-- Spec 8 测试/验收：每 task 单测 + Task 17 跨协议/故障/内存门禁。
-- Review Focus 每项都在对应 task 有明确测试步骤；未发现 spec 空白需求。
+- Spec 4 协议：Task 10–11 IMAP、Task 12–13 EWS、Task 14–15 Graph；TLS Task 3+16+18。
+- Spec 5 配置：Task 2（含 YAML schema、默认、合并、校验、热加载） + Task 18 E2E 热加载。
+- Spec 6 故障注入：Task 9 原语 + Task 11/12/14/17 协议映射与进程内矩阵 + Task 19 黑盒故障矩阵。
+- Spec 7 CLI/管理/日志：Task 1 骨架 + Task 16 + Task 18/19 E2E CLI/观测/脱敏。
+- Spec 8 测试/验收：每 task 单测 + Task 17 进程内跨协议/故障/内存门禁 + Task 18/19 黑盒 E2E、fuzz、资源边界与质量门禁；完整测试设计见 `2026-12-22-email-mock-server-test-design.md`。
+- Review Focus 每项都在对应 task 有明确测试步骤（含 Task 18/19 黑盒复核）；未发现 spec 空白需求。
