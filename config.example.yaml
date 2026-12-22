@@ -1,0 +1,79 @@
+log:
+  level: info
+  format: text
+
+admin:
+  listen_addr: "127.0.0.1:9090"
+
+auth:
+  password: ""
+  bearer_tokens: []
+  oauth:
+    enabled: true
+    clients: []
+    token_ttl: 1h
+
+protocols:
+  imap:
+    listen_addr: "0.0.0.0:1143"
+    implicit_tls_listen_addr: ""
+    starttls: true
+    tls: { mode: auto }
+  ews:
+    listen_addr: "0.0.0.0:8443"
+    path: "/EWS/Exchange.asmx"
+    exchange_version: "Exchange2016"
+    tls: { mode: auto }
+  graph:
+    listen_addr: "0.0.0.0:9443"
+    base_path: "/v1.0"
+    tls: { mode: auto }
+
+mailbox:
+  change_history: 1000
+
+shutdown_timeout: 5s
+
+defaults:
+  pre_auth_connect:
+    reject_rate: 0
+    slow_greeting_min_ms: 0
+    slow_greeting_max_ms: 0
+  connect:
+    reject_rate: 0
+    slow_greeting_min_ms: 0
+    slow_greeting_max_ms: 0
+  network:
+    reset_rate: 0
+    close_rate: 0
+    read_hang_min_ms: 0
+    read_hang_max_ms: 0
+    write_hang_min_ms: 0
+    write_hang_max_ms: 0
+  command:
+    delay_min_ms: 0
+    delay_max_ms: 0
+    error_rate: 0
+  body_transfer:
+    bytes_per_sec: 0
+    chunk_min_bytes: 1024
+    chunk_max_bytes: 16384
+  new_mail:
+    rate: 1
+    mail_size_min: 2048
+    mail_size_max: 65536
+    burst_probability: 0
+    min_virtual_users: 100
+  initial_mail:
+    mail_size_min: 1024
+    mail_size_max: 40960
+    buckets:
+      - { min_count: 3000, max_count: 20000, weight: 100 }
+
+domains:
+  "example.com":
+    profile:
+      network:
+        reset_rate: 0.0
+      command:
+        error_rate: 0.0
