@@ -5,6 +5,7 @@ docs/superpowers/
 # Build output and executables
 /mail-chaos
 /mail-chaos-race
+/mail-chaos-*
 *.exe
 *.dll
 *.so
@@ -13,7 +14,7 @@ docs/superpowers/
 *.out
 *.bin
 
-# Coverage, profiles and test artifacts
+# Coverage, profiles and logs
 *.coverprofile
 coverage.out
 coverage.html
@@ -23,10 +24,12 @@ mem.out
 *.log
 /tmp/
 
-# Local config and secrets
+# Local configuration (tracked example is config.example.yaml)
 config.yaml
 config.local.yaml
 *.local.yaml
+
+# Secrets and certificates
 .env
 .env.*
 !.env.example
@@ -37,8 +40,6 @@ config.local.yaml
 *.pfx
 secrets/
 credentials*.json
-*password*
-*secret*
 
 # Go workspace files (local to one machine)
 go.work
