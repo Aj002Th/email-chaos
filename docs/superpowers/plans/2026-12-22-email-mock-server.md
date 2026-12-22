@@ -22,6 +22,7 @@
 - 配置文件为 YAML，未知字段报错，错误聚合输出全部路径；`-config` 缺省 `config.yaml`。
 - CLI 日志不得输出密码与令牌原文；TLS `auto` 启动日志打印 SHA-256 指纹。
 - 每个 task 完成后必须通过该 task 的测试与 `go test ./...` 再提交；提交信息用英文短句。
+- **Git 工作流**：所有开发改动只做本地 commit，不自动 `git push` 到 GitHub；只有用户明确要求时才 push。
 - 目录以 spec 第 2.2 节为准，另增加 `internal/metrics/` 共享计数器和 `third_party/go-imap/` 本地补丁 fork。
 
 ## Test Architecture
@@ -858,7 +859,7 @@ go vet ./...
 go list -m all | grep -i 'ksogit\|kingsoft' && exit 1 || true
 go test ./... -run 'TestCrossProtocolConsistency|TestTLSProtocols|TestFaultMatrixAcrossProtocols|TestStreamingReadMemoryBounded' -v
 ```
-Expected: 全绿；无私有依赖；`go test ./internal/core/messagegen -run TestStreamingReadMemoryBounded` 通过；`go test ./internal/core/mailbox -run TestInitialMailboxSparseMemory` 通过。若测试失败按 systematic-debugging 修正实现而非放宽 spec。`git add -A && git commit -m "Add cross-protocol, fault-matrix and memory integration tests"`。最后更新 README（CLI 示例、协议与认证矩阵摘要、配置字段说明、限制与非目标）并检查 `git status` 干净；如远程需要同步，`git push origin master`。
+Expected: 全绿；无私有依赖；`go test ./internal/core/messagegen -run TestStreamingReadMemoryBounded` 通过；`go test ./internal/core/mailbox -run TestInitialMailboxSparseMemory` 通过。若测试失败按 systematic-debugging 修正实现而非放宽 spec。`git add -A && git commit -m "Add cross-protocol, fault-matrix and memory integration tests"`。最后更新 README（CLI 示例、协议与认证矩阵摘要、配置字段说明、限制与非目标）并检查 `git status` 干净；本地提交即可，不自动 push。
 
 ---
 
@@ -973,7 +974,7 @@ go test ./... -run '^$' # 可选快速编译
 go test ./internal/core/messagegen ./internal/protocol/graph ./internal/protocol/ews ./internal/protocol/imap -run 'Fuzz' -count=1
 make check
 ```
-Expected: 全部通过；`make check` 中 `go list -m all` 不含 `ksogit`/私有仓库；`go vet ./...` 无输出；race 无竞态；E2E 无跳过核心用例。若某时间阈值在 CI 抖动，只允许按 test design 的“留足余量/轮询截止”调整阈值，不得删断言或改成固定 sleep。`git add -A && git commit -m "Expand fault E2E, fuzz and quality gates"`。最终检查 `git status` 干净，必要时 `git push origin master`。
+Expected: 全部通过；`make check` 中 `go list -m all` 不含 `ksogit`/私有仓库；`go vet ./...` 无输出；race 无竞态；E2E 无跳过核心用例。若某时间阈值在 CI 抖动，只允许按 test design 的“留足余量/轮询截止”调整阈值，不得删断言或改成固定 sleep。`git add -A && git commit -m "Expand fault E2E, fuzz and quality gates"`。最终检查 `git status` 干净；本地提交即可，不自动 push。
 
 ---
 
