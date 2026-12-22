@@ -1,25 +1,44 @@
-# Build output
+# Superpowers workflow notes, plans, specs and local ledger (never commit)
+.superpowers/
+docs/superpowers/
+
+# Build output and executables
 /mail-chaos
 /mail-chaos-race
+*.exe
+*.dll
+*.so
+*.dylib
 *.test
 *.out
+*.bin
 
-# Coverage and profiles
+# Coverage, profiles and test artifacts
 *.coverprofile
 coverage.out
 coverage.html
 *.prof
 cpu.out
 mem.out
+*.log
+/tmp/
 
 # Local config and secrets
 config.yaml
+config.local.yaml
 *.local.yaml
 .env
 .env.*
 !.env.example
 *.pem
 *.key
+*.crt
+*.p12
+*.pfx
+secrets/
+credentials*.json
+*password*
+*secret*
 
 # Go workspace files (local to one machine)
 go.work
@@ -28,7 +47,9 @@ vendor/
 
 # Editor and OS junk
 .DS_Store
+Thumbs.db
 .idea/
 .vscode/
 *.swp
+*.swo
 *~
