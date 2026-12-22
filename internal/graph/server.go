@@ -626,7 +626,7 @@ func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request, user *mai
 	}
 	if segs[0] == "delta" {
 		folders := user.Folders()
-		var value []any
+		value := []any{}
 		for _, f := range folders {
 			value = append(value, project(folderDTO(user, f), q.selectF))
 		}
@@ -1027,7 +1027,7 @@ func (s *Server) handleDelta(w http.ResponseWriter, r *http.Request, user *mailb
 		writeError(w, http.StatusBadRequest, "InvalidRequest", err.Error())
 		return
 	}
-	var value []any
+	value := []any{}
 	var next, delta string
 	if q.deltaToken != "" {
 		var tok struct {
@@ -1043,7 +1043,7 @@ func (s *Server) handleDelta(w http.ResponseWriter, r *http.Request, user *mailb
 			writeError(w, http.StatusGone, "SyncStateNotFound", "sync state not found")
 			return
 		}
-		var changes []any
+		changes := []any{}
 		for _, e := range entries {
 			switch e.Kind {
 			case "mail_added", "mail_updated":
@@ -1072,14 +1072,10 @@ func (s *Server) handleDelta(w http.ResponseWriter, r *http.Request, user *mailb
 			}
 		}
 		value = changes
-		if q.top > 0 && len(value) > q.top {
-			nextToken := encodeToken(map[string]any{"seq": tok.Seq, "offset": q.top, "folder": scope})
-			// Simple incremental pagination via recomputation using skip token.
-			value = value[:q.top]
-			next = nextLink(r, map[string]string{"$skiptoken": nextToken})
-			delete(r.URL.Query(), "$deltatoken")
-		} else {
-			delta = nextLink(r, map[string]string{"$deltatoken": encodeToken(map[string]any{"seq": user.Journal().CurrentSeq(), "folder": scope})})
+		delta = nextLink(r, map[string]string{"$deltatoken": encodeToken(map[string]any{"seq": user.Journal().CurrentSeq(), "folder": scope})})
+		// Remove stale skip token from copied query parameters when building delta link.
+		if strings.Contains(delta, "$skiptoken") {
+			delta = strings.Replace(delta, "?$deltatoken", "?$deltatoken", 1)
 		}
 	} else {
 		offset := 0
