@@ -1,75 +1,112 @@
+# mail-chaos 示例配置
+# 字段完整说明、默认值、校验与故障语义见 docs/configuration.md
+# 修改后可用 `mail-chaos validate -config config.example.yaml` 预检
+
+# 日志级别: debug / info / warn / error；格式: text / json
 log:
   level: info
   format: text
 
+# 只读管理 HTTP 端口；listen_addr 留空则关闭
+# 提供 /healthz、/metrics、/debug/config/effective
 admin:
   listen_addr: "127.0.0.1:9090"
 
+# 三协议共用的认证配置
 auth:
+  # 共享密码；留空 "" 表示任意密码都通过，仅适合本地测试
   password: ""
+  # 静态 Bearer token -> 用户邮箱映射；可用于 EWS/Graph Bearer 和 IMAP XOAUTH2
   bearer_tokens: []
+  # 内置 OAuth token 端点（Graph /oauth2/v2.0/token）
   oauth:
     enabled: true
+    # client_credentials 客户端：{client_id, client_secret, user}
     clients: []
+    # OAuth access token 有效期
     token_ttl: 1h
 
 protocols:
   imap:
+    # 普通 IMAP 监听地址；留空则不启动
     listen_addr: "0.0.0.0:1143"
+    # 独立隐式 TLS（直接 TLS）监听地址；留空则关闭；非空要求 tls.mode 为 auto 或 files
     implicit_tls_listen_addr: ""
+    # 普通监听是否广告/允许 STARTTLS
     starttls: true
+    # TLS: mode=off/auto/files；files 需要 cert_file/key_file（按进程 cwd 解析）
     tls: { mode: auto }
+
   ews:
+    # EWS SOAP 监听地址；留空则不启动；tls.mode != off 时直接 HTTPS
     listen_addr: "0.0.0.0:8443"
     path: "/EWS/Exchange.asmx"
+    # 写入 SOAP ServerVersionInfo 的版本字符串
     exchange_version: "Exchange2016"
     tls: { mode: auto }
+
   graph:
+    # Graph REST 监听地址；留空则不启动；tls.mode != off 时直接 HTTPS
     listen_addr: "0.0.0.0:9443"
+    # API 基础路径前缀，例如 /v1.0/me/messages
     base_path: "/v1.0"
     tls: { mode: auto }
 
 mailbox:
+  # 每用户变更日志保留条数；影响 EWS SyncState、Graph delta、事件订阅窗口
   change_history: 1000
 
+# 收到 SIGINT/SIGTERM 后优雅关闭等待上限
 shutdown_timeout: 5s
 
+# 默认 Profile：故障注入/限速/邮件生成；按用户邮箱域名从 domains 覆盖
+# 每个字段的触发时机和行为见 docs/configuration.md 第 6 节
 defaults:
+  # TCP accept 后、认证前（只能使用 defaults，域名尚未知）
   pre_auth_connect:
-    reject_rate: 0
-    slow_greeting_min_ms: 0
+    reject_rate: 0          # 0..1；命中直接关闭连接，不发任何字节
+    slow_greeting_min_ms: 0 # 每连接首次写出前随机延迟 [min,max] ms
     slow_greeting_max_ms: 0
+  # 连接首次认证成功后、认证响应前
   connect:
-    reject_rate: 0
-    slow_greeting_min_ms: 0
+    reject_rate: 0          # 0..1；命中拒绝连接（IMAP 发 * BYE 后关闭）
+    slow_greeting_min_ms: 0 # 每连接认证成功后首次响应前随机延迟
     slow_greeting_max_ms: 0
+  # 认证后的读/写挂起与网络断开注入
   network:
-    reset_rate: 0
-    close_rate: 0
-    read_hang_min_ms: 0
+    reset_rate: 0           # 0..1；命中发 TCP RST 并关闭（优先于 close）
+    close_rate: 0           # 0..1；命中正常关闭连接
+    read_hang_min_ms: 0     # 每次连接读取前随机挂起
     read_hang_max_ms: 0
-    write_hang_min_ms: 0
+    write_hang_min_ms: 0    # 每次连接写出前随机挂起
     write_hang_max_ms: 0
+  # 认证后的命令/API 请求注入
   command:
-    delay_min_ms: 0
+    delay_min_ms: 0         # 执行前随机延迟
     delay_max_ms: 0
-    error_rate: 0
+    error_rate: 0           # 0..1；命中不执行并返回协议对应错误
+  # 正文/附件响应限速
   body_transfer:
-    bytes_per_sec: 0
-    chunk_min_bytes: 1024
+    bytes_per_sec: 0        # 每响应字节/秒；0 表示不限速
+    chunk_min_bytes: 1024   # bytes_per_sec > 0 时必须 >0 且 <= chunk_max_bytes
     chunk_max_bytes: 16384
+  # 运行期新邮件生成（调度器）
   new_mail:
-    rate: 1
-    mail_size_min: 2048
+    rate: 1                 # 每个域名目标封/秒；0 表示关闭
+    mail_size_min: 2048     # 生成邮件大小范围（字节，实际至少 1）
     mail_size_max: 65536
-    burst_probability: 0
-    min_virtual_users: 100
+    burst_probability: 0    # 0..1；命中时一次生成 2-10 封
+    min_virtual_users: 100  # 速率公式中活跃用户数的虚拟下限
+  # 用户首次创建时的初始邮箱（仅 INBOX）
   initial_mail:
     mail_size_min: 1024
     mail_size_max: 40960
+    # 加权数量区间：{min_count, max_count, weight}；非空，weight > 0
     buckets:
       - { min_count: 3000, max_count: 20000, weight: 100 }
 
+# 按收件人域名覆盖 Profile；只写需要覆盖的字段，其余继承 defaults
+# 可用 `mail-chaos profile -user alice@example.com` 查看合并结果
 domains:
   "example.com":
     profile:

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -74,6 +75,10 @@ func newServer(cfg *config.Store, ms *mailbox.Store, id *identity.Service, sched
 			fc, _ := conn.NetConn().(*fault.Conn)
 			s := &Session{cfg: cfg, ms: ms, id: id, sched: sched, obs: obs, logger: logger, fc: fc}
 			s.subscribed = map[string]bool{"inbox": true}
+			if obs != nil {
+				obs.IncActive("imap", 1)
+				s.activeCounted = true
+			}
 			return s, &imapserver.GreetingData{}, nil
 		},
 	})
@@ -104,9 +109,17 @@ type Session struct {
 	readOnly   bool
 	snapshot   []uint32
 	subscribed map[string]bool
+
+	activeCounted bool
+	activeOnce    sync.Once
 }
 
 func (s *Session) Close() error {
+	s.activeOnce.Do(func() {
+		if s.activeCounted && s.obs != nil {
+			s.obs.IncActive("imap", -1)
+		}
+	})
 	if s.release != nil {
 		s.release()
 		s.release = nil

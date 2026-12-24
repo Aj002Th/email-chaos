@@ -2,6 +2,13 @@
 
 内存态邮件服务端模拟器（Go），用于邮件迁移/代收拉取链路的稳定性与故障测试，同时提供 **IMAP、EWS、Graph** 三种协议接口。进程退出后邮箱数据清空，邮件正文/附件按需确定性生成。
 
+## 文档导航
+
+- [配置参考](docs/configuration.md)：每个配置字段的作用、默认值、校验、Profile 合并、故障注入/限速/邮件生成语义与热加载
+- [协议支持与客户端接入](docs/protocols.md)：IMAP/EWS/Graph 支持的命令/接口、认证、请求响应示例、兼容性与已知边界
+- [运行、CLI 与管理端](docs/operations.md)：CLI、启动关闭、管理端点与 Prometheus 指标、日志和排查
+- [测试说明](docs/testing.md)：分层测试、E2E/fuzz/bench、覆盖率与已知测试缺口
+
 ## 快速开始
 
 ```sh
@@ -28,7 +35,7 @@ mail-chaos profile    -config config.yaml -user alice@example.com
 mail-chaos version
 ```
 
-退出码：0 正常，1 运行期错误，2 配置/用法错误。
+退出码与完整参数说明见 [`docs/operations.md`](docs/operations.md)。
 
 ## 配置
 
@@ -47,7 +54,9 @@ protocols:
   graph: { listen_addr: "0.0.0.0:9443", base_path: "/v1.0", tls: { mode: auto } }
 ```
 
-完整字段见 `config.example.yaml`；故障注入包含 pre-auth/connect 拒绝、慢问候、网络 reset/close、读写挂起、命令延迟/错误、正文限速分段、初始/新增邮件与按域名覆盖。
+完整字段说明、默认值、按域名覆盖与故障注入语义见 [`docs/configuration.md`](docs/configuration.md)；可运行示例见 [`config.example.yaml`](config.example.yaml)。
+
+故障注入包含 pre-auth/connect 拒绝、慢问候、网络 reset/close、读写挂起、命令延迟/错误、正文限速分段、初始/新增邮件与按域名覆盖。支持的协议子集和客户端接入说明见 [`docs/protocols.md`](docs/protocols.md)。
 
 ## 协议与存储
 
@@ -64,6 +73,8 @@ protocols:
 - `GET /metrics`（Prometheus 文本格式）
 - `GET /debug/config/effective?domain=example.com`（不含密码/令牌）
 
+响应格式、Prometheus 指标和排查说明见 [`docs/operations.md`](docs/operations.md)。
+
 ## 测试
 
 - `make test` / `make race` / `make vet`
@@ -71,8 +82,12 @@ protocols:
 - `make test-fuzz`：模糊测试目标短跑
 - `make test-bench` / `make coverage`
 
+各层实际覆盖内容、运行方式和已知缺口见 [`docs/testing.md`](docs/testing.md)。
+
 ## 非目标与限制
 
 - 不真实发信到外部 SMTP，不持久化邮箱；不模拟日历/联系人/任务/共享邮箱/Exchange 管理命令。
 - 不接入真实 Azure AD/OAuth2 外部授权，不实现 SAML/WS-Security；NTLM 仅 NTLMv2。
 - 不做面向公网的生产级安全加固；定位于内网/测试环境。
+
+完整协议兼容边界见 [`docs/protocols.md`](docs/protocols.md)。
