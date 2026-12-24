@@ -1,5 +1,8 @@
 # mail-chaos
 
+[![CI](https://github.com/Aj002Th/email-chaos/actions/workflows/ci.yml/badge.svg)](https://github.com/Aj002Th/email-chaos/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Aj002Th/email-chaos)](https://github.com/Aj002Th/email-chaos/releases)
+
 内存态邮件服务端模拟器（Go），用于邮件迁移/代收拉取链路的稳定性与故障测试，同时提供 **IMAP、EWS、Graph** 三种协议接口。进程退出后邮箱数据清空，邮件正文/附件按需确定性生成。
 
 ## 文档导航
@@ -25,6 +28,8 @@ make test        # go test ./...
 make race        # go test -race ./...
 make vet
 ```
+
+预编译二进制可在 [Releases](https://github.com/Aj002Th/email-chaos/releases) 下载；标签 `v*.*.*` 推送后由 GitHub Actions 自动运行测试、交叉编译 Linux/macOS/Windows 归档并生成 `checksums.txt`。
 
 ## CLI
 

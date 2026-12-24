@@ -3,6 +3,7 @@
 docs/superpowers/
 
 # Build output and executables
+/dist/
 /mail-chaos
 /mail-chaos-race
 /mail-chaos-*

@@ -18,7 +18,8 @@ import (
 	"mail-chaos/internal/server"
 )
 
-const version = "dev"
+// version can be overridden at build time with -ldflags "-X main.version=vX.Y.Z".
+var version = "dev"
 
 func main() {
 	os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr))

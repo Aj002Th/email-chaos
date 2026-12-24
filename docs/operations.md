@@ -153,3 +153,41 @@ make clean             # 删除构建产物和 coverage.out
 - 所有邮箱数据仅在内存中，重启即清空；本服务不写磁盘持久化。
 - 项目定位为内网/测试模拟器：默认示例 `auto` 自签证书、空密码、静态 token 都是测试便利；不要直接暴露到公网或用于真实邮件投递。
 - 真实验证前可先 `validate`、启动后检查 `/healthz` 与 `/metrics`，再用实际客户端调用支持的协议子集；故障注入联调时先用确定性 `0/1` Profile 验证，再切回概率值。
+
+## 8. CI、发布与自动打包
+
+### 8.1 GitHub Actions
+
+- `.github/workflows/ci.yml`：push 到 `master`、PR、手动触发时运行。步骤：
+  - `gofmt` 格式检查
+  - `make check`（`go test -race ./...`、`go vet ./...`、`make test-e2e`、私有依赖扫描）
+  - `make test-fuzz`（3 个 fuzz 目标各 5s）
+  - `make test-bench`
+- `.github/workflows/release.yml`：推送 `v*.*.*` 标签时触发。先在 Ubuntu 上运行 `make check`，通过后：
+  - 用 `scripts/build-release.sh <tag>` 交叉编译 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`，生成 `.tar.gz` / `.zip` 和 `checksums.txt`
+  - 用原生 Linux 归档做 `mail-chaos version` 冒烟检查（期望输出 `mail-chaos <tag>`）
+  - 通过 `gh release create` 创建 GitHub Release 并上传全部归档和校验和；若 Release 已存在则 `gh release upload --clobber` 更新资产
+
+### 8.2 本地预览发布包
+
+```sh
+make build VERSION=v0.0.1
+./mail-chaos version
+make release VERSION=v0.0.1   # 或 ./scripts/build-release.sh v0.0.1；输出到 dist/
+```
+
+归档命名：`mail-chaos_<version>_<os>_<arch>.tar.gz`（Windows 为 `.zip`），包内含可执行文件、`README.md`、`config.example.yaml` 和 `docs/*.md`。
+
+### 8.3 发布新版本流程
+
+```sh
+git tag -a v0.0.1 -m "mail-chaos v0.0.1"
+git push origin v0.0.1
+```
+
+推送标签后等待 Release workflow 完成，检查 GitHub Releases 中的归档、`checksums.txt` 与自动生成的 release notes。需要本地核对校验和时可运行：
+
+```sh
+cd dist
+sha256sum -c checksums.txt
+```

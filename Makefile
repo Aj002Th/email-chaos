@@ -1,13 +1,17 @@
 GO ?= go
 BIN := mail-chaos
 GOENV := CGO_ENABLED=0
+VERSION ?= dev
 
-.PHONY: all build build-race test vet race test-e2e test-e2e-race test-fuzz test-bench coverage check clean
+.PHONY: all build build-race release test vet race test-e2e test-e2e-race test-fuzz test-bench coverage check clean
 
 all: build
 
 build:
-	$(GOENV) $(GO) build -o $(BIN) .
+	$(GOENV) $(GO) build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o $(BIN) .
+
+release:
+	./scripts/build-release.sh "$(VERSION)"
 
 build-race:
 	$(GO) build -race -o $(BIN)-race .
