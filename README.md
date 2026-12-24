@@ -89,6 +89,10 @@ protocols:
 
 各层实际覆盖内容、运行方式和已知缺口见 [`docs/testing.md`](docs/testing.md)。
 
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。
+
 ## 非目标与限制
 
 - 不真实发信到外部 SMTP，不持久化邮箱；不模拟日历/联系人/任务/共享邮箱/Exchange 管理命令。

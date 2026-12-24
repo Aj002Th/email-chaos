@@ -39,7 +39,7 @@ for target in "${TARGETS[@]}"; do
     -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
     -o "$stage/$bin" .)
 
-  cp "$ROOT/README.md" "$ROOT/config.example.yaml" "$stage/"
+  cp "$ROOT/README.md" "$ROOT/config.example.yaml" "$ROOT/LICENSE" "$stage/"
   mkdir -p "$stage/docs"
   cp "$ROOT"/docs/*.md "$stage/docs/"
 
