@@ -323,3 +323,42 @@ defaults:
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestIMAPMoveRawExpungeSequenceNumbers(t *testing.T) {
+	addr, _ := startTestServer(t)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	if _, err := r.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	send := func(cmd, tag string) []string {
+		if _, err := fmt.Fprintf(conn, "%s\r\n", cmd); err != nil {
+			t.Fatal(err)
+		}
+		var lines []string
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, strings.TrimSpace(line))
+			if strings.HasPrefix(line, tag+" ") {
+				return lines
+			}
+		}
+	}
+	send("a1 LOGIN alice@example.com secret", "a1")
+	send("a2 SELECT INBOX", "a2")
+	lines := send(`a3 MOVE 1:2 "Trash"`, "a3")
+	joined := strings.Join(lines, "\n")
+	if strings.Contains(joined, "* 0 EXPUNGE") {
+		t.Fatalf("invalid zero expunge sequence in response:\n%s", joined)
+	}
+	if !strings.Contains(joined, "* 2 EXPUNGE") || !strings.Contains(joined, "* 1 EXPUNGE") {
+		t.Fatalf("expected expunge responses for original seq 2 and 1:\n%s", joined)
+	}
+}

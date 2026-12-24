@@ -590,6 +590,8 @@ func (s *Session) Expunge(w *imapserver.ExpungeWriter, uids *imap.UIDSet) error 
 		}
 		removedBefore++
 	}
+	// Keep the selected view in sync so the post-command Poll does not emit duplicates.
+	s.snapshot = filterUIDs(s.snapshot, removedSet)
 	return nil
 }
 
@@ -688,6 +690,7 @@ func (s *Session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 	}
 	var srcUIDs, dstUIDs imap.UIDSet
 	var movedSeqs []int
+	movedUIDs := make(map[uint32]bool)
 	for i, m := range metas {
 		if !selectedBySet(numSet, uint32(i+1), m.UID) {
 			continue
@@ -699,17 +702,29 @@ func (s *Session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 		srcUIDs.AddNum(imap.UID(m.UID))
 		dstUIDs.AddNum(imap.UID(mv.UID))
 		movedSeqs = append(movedSeqs, i+1)
+		movedUIDs[m.UID] = true
 	}
 	if err := w.WriteCopyData(&imap.CopyData{UIDValidity: src.UIDValidity, SourceUIDs: srcUIDs, DestUIDs: dstUIDs}); err != nil {
 		return err
 	}
+	// Original sequence numbers in descending order remain valid while messages are removed.
 	for i := len(movedSeqs) - 1; i >= 0; i-- {
-		adjusted := movedSeqs[i] - (len(movedSeqs) - 1 - i)
-		if err := w.WriteExpunge(uint32(adjusted)); err != nil {
+		if err := w.WriteExpunge(uint32(movedSeqs[i])); err != nil {
 			return err
 		}
 	}
+	s.snapshot = filterUIDs(s.snapshot, movedUIDs)
 	return nil
+}
+
+func filterUIDs(uids []uint32, removed map[uint32]bool) []uint32 {
+	out := make([]uint32, 0, len(uids))
+	for _, uid := range uids {
+		if !removed[uid] {
+			out = append(out, uid)
+		}
+	}
+	return out
 }
 
 func (s *Session) resolveSelected() (mailbox.Folder, error) {

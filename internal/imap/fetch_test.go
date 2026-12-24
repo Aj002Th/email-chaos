@@ -200,3 +200,29 @@ defaults:
 		t.Fatalf("body transfer not rate limited: %v", elapsed)
 	}
 }
+
+func TestIMAPMoveMultipleMessages(t *testing.T) {
+	addr, _ := startTestServer(t)
+	c, err := imapclient.DialInsecure(addr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Login("alice@example.com", "secret").Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Move(imap.SeqSetNum(1, 2), "Trash").Wait(); err != nil {
+		t.Fatalf("move multiple: %v", err)
+	}
+	sel, err := c.Select("INBOX", nil).Wait()
+	if err != nil || sel.NumMessages != 3 {
+		t.Fatalf("inbox after move: %+v err=%v", sel, err)
+	}
+	trash, err := c.Select("Trash", nil).Wait()
+	if err != nil || trash.NumMessages != 2 {
+		t.Fatalf("trash after move: %+v err=%v", trash, err)
+	}
+}
