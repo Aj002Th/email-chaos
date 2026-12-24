@@ -52,7 +52,6 @@ func New(cfg *config.Store, ms *mailbox.Store, id *identity.Service, sched *sche
 		imap.CapUIDPlus:    {},
 		imap.CapMove:       {},
 		imap.CapSpecialUse: {},
-		imap.CapID:         {},
 		imap.CapIdle:       {},
 		imap.CapUnselect:   {},
 	}
@@ -216,10 +215,6 @@ func (s *Session) Namespace() (*imap.NamespaceData, error) {
 		return nil, err
 	}
 	return &imap.NamespaceData{Personal: []imap.NamespaceDescriptor{{Prefix: "", Delim: '/'}}}, nil
-}
-
-func (s *Session) ID(idData *imap.IDData) (*imap.IDData, error) {
-	return &imap.IDData{Name: "mail-chaos", Version: "dev"}, nil
 }
 
 func standardIMAPName(kind mailbox.FolderKind) string {

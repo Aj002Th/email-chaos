@@ -45,7 +45,7 @@ go test ./... -count=1             # 禁用测试缓存，排查偶发失败时�
 | `internal/fault` | `fault_test.go` | pre-auth 拒绝 0 字节、慢问候下界、hang 取消、BeforeCommand 0/1 矩阵与 reset 优先、正文零速率单次写、限速/分段/故障、指标计数 |
 | `internal/tlsutil` | `tlsutil_test.go` | auto 自签证书 SAN/指纹/真实握手、off、files 加载与缺失报错 |
 | `internal/metrics` | `metrics_test.go` | Prometheus 输出名称/标签、gauge/counter、nil receiver 安全 |
-| `internal/imap` | `session_test.go`, `fetch_test.go` | 真实回环 listener + `go-imap/v2` 客户端；登录/列表/选择/STATUS、文件夹/APPEND/STORE/COPY/MOVE/EXPUNGE、raw ID、PLAIN、STARTTLS、PEEK/Partial/SEARCH/UID SEARCH、IDLE 推送、body 限速、command error 注入 |
+| `internal/imap` | `session_test.go`, `fetch_test.go` | 真实回环 listener + `go-imap/v2` 客户端；登录/列表/选择/STATUS、文件夹/APPEND/STORE/COPY/MOVE/EXPUNGE、不广告 ID 能力并验证 ID 返回 BAD、PLAIN、STARTTLS、PEEK/Partial/SEARCH/UID SEARCH、IDLE 推送、body 限速、command error 注入 |
 | `internal/ews` | `ews_test.go`, `sync_test.go`, `fuzz_test.go` | `httptest` + 手写 SOAP 1.1/1.2 请求；Basic/Bearer、GetFolder/FindFolder/GetItem/FindItem/GetAttachment、SyncFolderHierarchy/SyncFolderItems 与过期状态、Create/Update/Move/Copy/Delete 与文件夹写操作、Subscribe/GetEvents 新邮件流式事件、SOAP XML fuzz |
 | `internal/graph` | `graph_test.go`, `delta_test.go`, `fuzz_test.go` | OAuth 令牌端点与鉴权错误、文件夹 CRUD/childFolders、消息列表/详情/`$value`、`$filter/$select/$top/$skip/$count/$orderby`、附件列表/内容/`$value`、batch 与 20 上限、delta 初始分页/增量/410 过期/@removed、PATCH/DELETE/move、filter parser fuzz |
 | `internal/server` | `server_test.go`, `integration_test.go` | 三协议同时启动/实际地址、admin healthz/metrics/生效配置脱敏、关闭监听与挂起连接、跨协议 MIME 字节一致与状态互通（IMAP/EWS/Graph）、进程内 command.error_rate/pre-auth 拒绝故障矩阵 |
@@ -66,7 +66,7 @@ E2E 不覆盖完整 EWS/Graph 流式/同步矩阵；这些目前由 `internal/ew
 
 ### 3. Fuzz 与基准
 
-- Fuzz：`FuzzMessagegenParseRaw`、`FuzzGraphFilter`、`FuzzEWSSOAPAction`。种子语料在 `go test ./...` 中自动执行；`make test-fuzz` 每个目标跑 5s。当前没有 IMAP 命令解析 fuzz（原始 ID/坏命令由普通测试覆盖）。
+- Fuzz：`FuzzMessagegenParseRaw`、`FuzzGraphFilter`、`FuzzEWSSOAPAction`。种子语料在 `go test ./...` 中自动执行；`make test-fuzz` 每个目标跑 5s。当前没有 IMAP 命令解析 fuzz（ID 不支持返回 BAD、坏命令由普通测试覆盖）。
 - Benchmark：`BenchmarkMessageRead` 只测 `messagegen` 32KB 分块读取（约 0.6 GB/s、0 allocs/op 级别，取决于机器）。`TestStreamingReadChunksAllocs` 断言分块读不产生随消息大小增长的分配；`internal/mailbox.TestInitialMailboxSparseStorage` 通过内部结构断言 2 万封初始邮件不逐封分配元数据（不是正式 benchmark）。
 
 ## 覆盖率现状与缺口

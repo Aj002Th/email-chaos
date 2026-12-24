@@ -13,8 +13,8 @@ import (
 	"github.com/emersion/go-sasl"
 
 	"mail-chaos/internal/config"
-	imapserver "mail-chaos/internal/imap"
 	"mail-chaos/internal/identity"
+	imapserver "mail-chaos/internal/imap"
 	"mail-chaos/internal/mailbox"
 	"mail-chaos/internal/metrics"
 	"mail-chaos/internal/scheduler"

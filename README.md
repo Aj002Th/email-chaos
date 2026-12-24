@@ -51,7 +51,7 @@ protocols:
 
 ## 协议与存储
 
-- IMAP：`go-imap/v2`（本地最小补丁 fork 支持 `ID`）；支持登录/PLAIN/XOAUTH2、STARTTLS/隐式 TLS、目录/文件夹操作、SEARCH、FETCH（section/PARTIAL/BODYSTRUCTURE）、STORE、COPY、MOVE、UIDPLUS、EXPUNGE、IDLE 推送。
+- IMAP：外部依赖 `github.com/emersion/go-imap/v2`（上游）；支持登录/PLAIN/XOAUTH2、STARTTLS/隐式 TLS、目录/文件夹操作、SEARCH、FETCH（section/PARTIAL/BODYSTRUCTURE）、STORE、COPY、MOVE、UIDPLUS、EXPUNGE、IDLE 推送。`ID`（RFC 2971）暂不支持，收到会返回 `BAD`。
 - EWS：SOAP 1.1/1.2，Basic/Bearer/NTLMv2，GetFolder/FindFolder/GetItem/FindItem/GetAttachment/SyncFolderItems/SyncFolderHierarchy/Subscribe/GetEvents 及常用文件夹/邮件写操作。
 - Graph：v1.0 风格 REST/OData，Bearer/OAuth 令牌端点、mailFolders、messages、`$value`、attachments、delta、`$batch`、move/PATCH/DELETE。
 - 共享内存邮箱内核：初始邮件稀疏存储，正文/附件按需生成；变更日志与事件通知驱动三协议同步。

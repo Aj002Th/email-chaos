@@ -196,7 +196,7 @@ func TestIMAPWorkflow(t *testing.T) {
 	}
 }
 
-func TestIMAPIDRaw(t *testing.T) {
+func TestIMAPIDUnsupported(t *testing.T) {
 	addr, _ := startTestServer(t)
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -218,21 +218,12 @@ func TestIMAPIDRaw(t *testing.T) {
 		}
 	}
 	fmt.Fprintf(conn, "a2 ID (\"name\" \"test\")\r\n")
-	var gotID bool
-	for {
-		line, err := r.ReadString('\n')
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.HasPrefix(line, "* ID (") && strings.Contains(line, "\"name\" \"mail-chaos\"") {
-			gotID = true
-		}
-		if strings.HasPrefix(line, "a2 ") {
-			break
-		}
+	line, err := r.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !gotID {
-		t.Fatal("did not receive ID response with server name")
+	if !strings.HasPrefix(line, "a2 BAD") {
+		t.Fatalf("expected BAD for unsupported ID, got %q", line)
 	}
 }
 
