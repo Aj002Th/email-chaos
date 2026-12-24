@@ -158,6 +158,19 @@ func (b *builder) addFill(n int64, seed uint64) (start, end int64) {
 	return start, b.off
 }
 
+func sanitizeHeaderValue(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\r' || c == '\n' || c == 0 {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 func commonHeader(spec Spec, contentType string) string {
 	date := spec.Date
 	if date.IsZero() {
@@ -165,8 +178,10 @@ func commonHeader(spec Spec, contentType string) string {
 	}
 	subject := fmt.Sprintf("mail-chaos %d", spec.MessageSeed)
 	msgID := fmt.Sprintf("%016x@mail-chaos.local", spec.MessageSeed)
+	from := sanitizeHeaderValue(spec.From)
+	to := sanitizeHeaderValue(spec.To)
 	return fmt.Sprintf("Date: %s\r\nFrom: %s\r\nTo: %s\r\nSubject: %s\r\nMessage-ID: <%s>\r\nMIME-Version: 1.0\r\nContent-Type: %s\r\n\r\n",
-		date.UTC().Format(time.RFC1123Z), spec.From, spec.To, subject, msgID, contentType)
+		date.UTC().Format(time.RFC1123Z), from, to, subject, msgID, contentType)
 }
 
 func baseEnvelope(spec Spec) Envelope {
@@ -177,8 +192,8 @@ func baseEnvelope(spec Spec) Envelope {
 	return Envelope{
 		Date:      date,
 		Subject:   fmt.Sprintf("mail-chaos %d", spec.MessageSeed),
-		From:      spec.From,
-		To:        spec.To,
+		From:      sanitizeHeaderValue(spec.From),
+		To:        sanitizeHeaderValue(spec.To),
 		MessageID: fmt.Sprintf("%016x@mail-chaos.local", spec.MessageSeed),
 	}
 }

@@ -3,7 +3,6 @@ package graph
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -176,6 +175,7 @@ func hijackClose(w http.ResponseWriter) {
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfg.Current()
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 	if strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token") && r.Method == http.MethodPost {
 		s.handleToken(w, r)
 		return
@@ -204,12 +204,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := s.ms.GetOrCreate(ident.Email)
-	release := s.sched.Acquire(ident.Email)
-	defer release()
-	if s.obs != nil {
-		s.obs.IncActive("graph", 1)
-		defer s.obs.IncActive("graph", -1)
-	}
+	s.sched.Touch(ident.Email)
 	fc := fault.ConnFromContext(r.Context())
 	if fc != nil {
 		fc.SetProfileGetter(func() config.Profile { return user.Profile() })
@@ -233,6 +228,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusTooManyRequests, "TooManyRequests", "injected command error")
 			return
 		}
+		w = fault.NewResponseWriter(w, fc, r.Context())
 	}
 
 	if rel == "/$batch" && r.Method == http.MethodPost {
@@ -307,8 +303,26 @@ func splitPath(rel string) []string {
 	return out
 }
 
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeError(w, http.StatusRequestEntityTooLarge, "RequestEntityTooLarge", "request body too large")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "InvalidRequest", "invalid JSON")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "invalid_request", "error_description": "request body too large"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "error_description": "form parse error"})
 		return
 	}
@@ -412,20 +426,20 @@ func encMsgID(folderID string, id mailbox.MessageID) string {
 	return base64.RawURLEncoding.EncodeToString([]byte("m|" + folderID + "|" + strconv.FormatUint(uint64(id), 10)))
 }
 
-func decMsgID(s string) (mailbox.MessageID, error) {
+func decMsgID(s string) (string, mailbox.MessageID, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	parts := strings.Split(string(raw), "|")
 	if len(parts) != 3 || parts[0] != "m" {
-		return 0, errors.New("invalid id")
+		return "", 0, errors.New("invalid id")
 	}
 	id, err := strconv.ParseUint(parts[2], 10, 64)
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
-	return mailbox.MessageID(id), nil
+	return parts[1], mailbox.MessageID(id), nil
 }
 
 func encAttID(msgID mailbox.MessageID, attID string) string {
@@ -446,6 +460,16 @@ func decAttID(s string) (mailbox.MessageID, string, error) {
 		return 0, "", err
 	}
 	return mailbox.MessageID(id), parts[2], nil
+}
+
+func validHeaderValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\r' || c == '\n' || c == 0 || c == 0x7f || (c < 0x20 && c != '\t') {
+			return false
+		}
+	}
+	return true
 }
 
 func partText(content messagegen.Message, contentType string) string {
@@ -483,6 +507,10 @@ func messageDTO(meta mailbox.MessageMeta, content messagegen.Message) map[string
 		return map[string]any{"emailAddress": map[string]any{"address": addr, "name": addr}}
 	}
 	plain := partText(content, "text/plain")
+	preview := content.Preview()
+	if len(preview) > 255 {
+		preview = preview[:255]
+	}
 	headers := []map[string]any{
 		{"name": "Subject", "value": meta.Envelope.Subject},
 		{"name": "From", "value": meta.Envelope.From},
@@ -494,14 +522,13 @@ func messageDTO(meta mailbox.MessageMeta, content messagegen.Message) map[string
 	return map[string]any{
 		"id": encMsgID(meta.FolderID, meta.ID), "createdDateTime": date, "lastModifiedDateTime": date,
 		"receivedDateTime": date, "sentDateTime": sent, "subject": meta.Envelope.Subject,
-		"bodyPreview": meta.Envelope.Subject, "importance": "normal",
+		"bodyPreview": preview, "importance": "normal",
 		"isRead": meta.Flags&mailbox.FlagSeen != 0, "isDraft": meta.Flags&mailbox.FlagDraft != 0,
 		"hasAttachments": meta.HasAttachments,
 		"sender":         mailboxAddr(meta.Envelope.From), "from": mailboxAddr(meta.Envelope.From),
 		"toRecipients": []any{mailboxAddr(meta.Envelope.To)}, "ccRecipients": []any{}, "bccRecipients": []any{}, "replyTo": []any{},
 		"internetMessageId": "<" + meta.Envelope.MessageID + ">", "internetMessageHeaders": headers,
 		"body": body, "uniqueBody": map[string]any{"contentType": "text", "content": plain},
-		"bodyPreviewText": plain,
 	}
 }
 
@@ -609,8 +636,7 @@ func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request, user *mai
 				DisplayName    string `json:"displayName"`
 				ParentFolderID string `json:"parentFolderId"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				writeError(w, http.StatusBadRequest, "InvalidRequest", "invalid JSON")
+			if !decodeJSONBody(w, r, &req) {
 				return
 			}
 			f, err := user.CreateFolder(req.DisplayName, req.ParentFolderID)
@@ -645,8 +671,7 @@ func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request, user *mai
 			writeJSON(w, http.StatusOK, project(folderDTO(user, f), q.selectF))
 		case http.MethodPatch:
 			var req map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				writeError(w, http.StatusBadRequest, "InvalidRequest", "invalid JSON")
+			if !decodeJSONBody(w, r, &req) {
 				return
 			}
 			for k := range req {
@@ -736,7 +761,7 @@ func (s *Server) handleFolderMessages(w http.ResponseWriter, r *http.Request, us
 	}
 	// Support nested message paths under /mailFolders/{id}/messages/{mid}.
 	meta, content, err := s.lookupMessage(user, rest[0])
-	if err != nil {
+	if err != nil || meta.FolderID != folder.ID {
 		writeError(w, http.StatusNotFound, "ErrorItemNotFound", "message not found")
 		return
 	}
@@ -781,11 +806,18 @@ func (s *Server) writeMessageList(w http.ResponseWriter, r *http.Request, entrie
 }
 
 func (s *Server) lookupMessage(user *mailbox.User, id string) (mailbox.MessageMeta, messagegen.Message, error) {
-	msgID, err := decMsgID(id)
+	folderID, msgID, err := decMsgID(id)
 	if err != nil {
 		return mailbox.MessageMeta{}, nil, err
 	}
-	return user.MessageByID(msgID)
+	meta, content, err := user.MessageByID(msgID)
+	if err != nil {
+		return mailbox.MessageMeta{}, nil, err
+	}
+	if meta.FolderID != folderID {
+		return mailbox.MessageMeta{}, nil, errors.New("message not found")
+	}
+	return meta, content, nil
 }
 
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request, user *mailbox.User, segs []string, q *graphQuery, fc *fault.Conn) {
@@ -825,11 +857,9 @@ func (s *Server) serveMessageResource(w http.ResponseWriter, r *http.Request, us
 			writeJSON(w, http.StatusOK, project(messageDTO(meta, content), q.selectF))
 		case http.MethodPatch:
 			var req map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				writeError(w, http.StatusBadRequest, "InvalidRequest", "invalid JSON")
+			if !decodeJSONBody(w, r, &req) {
 				return
 			}
-			flags := meta.Flags
 			for k, v := range req {
 				switch k {
 				case "isRead":
@@ -838,22 +868,21 @@ func (s *Server) serveMessageResource(w http.ResponseWriter, r *http.Request, us
 						writeError(w, http.StatusBadRequest, "InvalidRequest", "isRead must be boolean")
 						return
 					}
+					var err error
 					if b {
-						flags |= mailbox.FlagSeen
+						meta, err = user.AddFlags(meta.FolderID, meta.UID, mailbox.FlagSeen)
 					} else {
-						flags &^= mailbox.FlagSeen
+						meta, err = user.ClearFlags(meta.FolderID, meta.UID, mailbox.FlagSeen)
+					}
+					if err != nil {
+						writeError(w, http.StatusNotFound, "ErrorItemNotFound", "message not found")
+						return
 					}
 				default:
 					writeError(w, http.StatusBadRequest, "InvalidRequest", "unsupported property "+k)
 					return
 				}
 			}
-			updated, err := user.SetFlags(meta.FolderID, meta.UID, flags)
-			if err != nil {
-				writeError(w, http.StatusNotFound, "ErrorItemNotFound", "message not found")
-				return
-			}
-			meta = updated
 			writeJSON(w, http.StatusOK, project(messageDTO(meta, content), q.selectF))
 		case http.MethodDelete:
 			trash, _ := user.StandardFolder(mailbox.FolderTrash)
@@ -891,8 +920,8 @@ func (s *Server) serveMessageResource(w http.ResponseWriter, r *http.Request, us
 			writeJSON(w, http.StatusOK, map[string]any{"value": value})
 			return
 		}
-		_, attID, err := decAttID(rest[1])
-		if err != nil {
+		attMsgID, attID, err := decAttID(rest[1])
+		if err != nil || attMsgID != meta.ID {
 			writeError(w, http.StatusNotFound, "ErrorItemNotFound", "attachment not found")
 			return
 		}
@@ -914,13 +943,8 @@ func (s *Server) serveMessageResource(w http.ResponseWriter, r *http.Request, us
 			s.writeRawBytes(w, data, target.ContentType, fc)
 			return
 		}
-		data := make([]byte, target.Part.BodyLen)
-		_, _ = content.ReadAt(data, target.Part.BodyStart)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"id": encAttID(meta.ID, target.ID), "lastModifiedDateTime": meta.InternalDate.UTC().Format(time.RFC3339),
-			"contentType": target.ContentType, "size": target.Size, "name": target.Name, "isInline": false,
-			"contentBytes": base64.StdEncoding.EncodeToString(data),
-		})
+		s.writeAttachmentDetail(w, meta, target, content)
+		return
 	case "move":
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusBadRequest, "InvalidRequest", "unsupported method")
@@ -929,8 +953,7 @@ func (s *Server) serveMessageResource(w http.ResponseWriter, r *http.Request, us
 		var req struct {
 			DestinationID string `json:"destinationId"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "InvalidRequest", "invalid JSON")
+		if !decodeJSONBody(w, r, &req) {
 			return
 		}
 		dest, ok := resolveFolder(user, req.DestinationID)
@@ -949,27 +972,42 @@ func (s *Server) serveMessageResource(w http.ResponseWriter, r *http.Request, us
 	}
 }
 
-func (s *Server) writeRawContent(w http.ResponseWriter, r *http.Request, content messagegen.Message, contentType string, fc *fault.Conn) {
+func (s *Server) writeAttachmentDetail(w http.ResponseWriter, meta mailbox.MessageMeta, att *messagegen.Attachment, content messagegen.Message) {
+	dto := map[string]any{
+		"id": encAttID(meta.ID, att.ID), "lastModifiedDateTime": meta.InternalDate.UTC().Format(time.RFC3339),
+		"contentType": att.ContentType, "size": att.Size, "name": att.Name, "isInline": false,
+	}
+	b, err := json.Marshal(dto)
+	if err != nil || len(b) < 2 {
+		writeError(w, http.StatusInternalServerError, "InternalServerError", "encode failed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(b[:len(b)-1])
+	_, _ = w.Write([]byte(`,"contentBytes":"`))
+	enc := base64.NewEncoder(base64.StdEncoding, w)
+	if att.Part != nil && att.Part.BodyLen > 0 {
+		buf := make([]byte, 32*1024)
+		_, _ = io.CopyBuffer(enc, io.NewSectionReader(content, att.Part.BodyStart, att.Part.BodyLen), buf)
+	}
+	_ = enc.Close()
+	_, _ = w.Write([]byte(`"}`))
+}
+
+func (s *Server) writeRawContent(w http.ResponseWriter, r *http.Request, content messagegen.Message, contentType string, _ *fault.Conn) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", strconv.FormatInt(content.Size(), 10))
 	w.WriteHeader(http.StatusOK)
-	var dst io.Writer = w
-	if fc != nil {
-		dst = fc.NewBodyWriter(r.Context(), w)
-	}
 	buf := make([]byte, 32*1024)
-	_, _ = io.CopyBuffer(dst, io.NewSectionReader(content, 0, content.Size()), buf)
+	_, _ = io.CopyBuffer(w, io.NewSectionReader(content, 0, content.Size()), buf)
 }
 
-func (s *Server) writeRawBytes(w http.ResponseWriter, data []byte, contentType string, fc *fault.Conn) {
+func (s *Server) writeRawBytes(w http.ResponseWriter, data []byte, contentType string, _ *fault.Conn) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
-	var dst io.Writer = w
-	if fc != nil {
-		dst = fc.NewBodyWriter(context.Background(), w)
-	}
-	_, _ = dst.Write(data)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) createMessage(w http.ResponseWriter, r *http.Request, user *mailbox.User, folder mailbox.Folder, q *graphQuery) {
@@ -986,13 +1024,18 @@ func (s *Server) createMessage(w http.ResponseWriter, r *http.Request, user *mai
 			} `json:"emailAddress"`
 		} `json:"toRecipients"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "InvalidRequest", "invalid JSON")
+	if decodeJSONBody(w, r, &req) {
+		// decoding succeeded
+	} else {
 		return
 	}
 	to := ""
 	if len(req.ToRecipients) > 0 {
 		to = req.ToRecipients[0].EmailAddress.Address
+	}
+	if !validHeaderValue(req.Subject) || !validHeaderValue(to) {
+		writeError(w, http.StatusBadRequest, "InvalidRequest", "invalid header value")
+		return
 	}
 	now := time.Now().UTC()
 	mime := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s",
@@ -1014,13 +1057,50 @@ func (s *Server) createMessage(w http.ResponseWriter, r *http.Request, user *mai
 	writeJSON(w, http.StatusCreated, project(messageDTO(meta, content), q.selectF))
 }
 
+type deltaTokenState struct {
+	Seq    uint64 `json:"seq"`
+	Folder string `json:"folder"`
+	Offset int    `json:"offset,omitempty"`
+}
+
+type deltaSkipState struct {
+	Init   bool   `json:"init"`
+	Offset int    `json:"offset"`
+	Seq    uint64 `json:"seq,omitempty"`
+	Folder string `json:"folder,omitempty"`
+}
+
+func deltaURL(r *http.Request, tokenKey, token string, keepTop bool) string {
+	q := url.Values{}
+	keys := []string{"$filter", "$select", "$orderby"}
+	if keepTop {
+		keys = append(keys, "$top")
+	}
+	for _, k := range keys {
+		if v := r.URL.Query().Get(k); v != "" {
+			q.Set(k, v)
+		}
+	}
+	q.Set(tokenKey, token)
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	u := url.URL{Scheme: scheme, Host: r.Host, Path: r.URL.Path, RawQuery: q.Encode()}
+	return u.String()
+}
+
 func (s *Server) handleDelta(w http.ResponseWriter, r *http.Request, user *mailbox.User, scope string, q *graphQuery) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusBadRequest, "InvalidRequest", "unsupported method")
 		return
 	}
-	if q.skip > 0 && (q.deltaToken != "" || q.skipToken != "") {
-		writeError(w, http.StatusBadRequest, "InvalidRequest", "$skip cannot be combined with delta tokens")
+	if q.skip > 0 {
+		writeError(w, http.StatusBadRequest, "InvalidRequest", "$skip is not supported for delta queries")
+		return
+	}
+	if q.deltaToken != "" && q.skipToken != "" {
+		writeError(w, http.StatusBadRequest, "InvalidRequest", "conflicting delta tokens")
 		return
 	}
 	if err := validateSelect(q.selectF, messageFields); err != nil {
@@ -1030,15 +1110,16 @@ func (s *Server) handleDelta(w http.ResponseWriter, r *http.Request, user *mailb
 	value := []any{}
 	var next, delta string
 	if q.deltaToken != "" {
-		var tok struct {
-			Seq    uint64 `json:"seq"`
-			Folder string `json:"folder"`
-		}
+		var tok deltaTokenState
 		if err := decodeToken(q.deltaToken, &tok); err != nil {
 			writeError(w, http.StatusBadRequest, "InvalidRequest", "invalid delta token")
 			return
 		}
-		entries, ok := user.Journal().Since(tok.Seq)
+		if tok.Folder != scope {
+			writeError(w, http.StatusBadRequest, "InvalidRequest", "delta token does not match resource scope")
+			return
+		}
+		entries, snapshotSeq, ok := user.Journal().SinceSeq(tok.Seq)
 		if !ok {
 			writeError(w, http.StatusGone, "SyncStateNotFound", "sync state not found")
 			return
@@ -1054,6 +1135,9 @@ func (s *Server) handleDelta(w http.ResponseWriter, r *http.Request, user *mailb
 				if err != nil {
 					continue
 				}
+				if q.filter != nil && !q.filter.match(msgView{meta: meta, content: content}) {
+					continue
+				}
 				changes = append(changes, project(messageDTO(meta, content), q.selectF))
 			case "mail_removed":
 				if scope != "" && e.FolderID != scope {
@@ -1063,32 +1147,75 @@ func (s *Server) handleDelta(w http.ResponseWriter, r *http.Request, user *mailb
 			case "mail_moved":
 				if scope == "" || e.FolderID == scope {
 					if meta, content, err := user.MessageByID(mailbox.MessageID(e.MessageID)); err == nil {
-						changes = append(changes, project(messageDTO(meta, content), q.selectF))
+						if q.filter == nil || q.filter.match(msgView{meta: meta, content: content}) {
+							changes = append(changes, project(messageDTO(meta, content), q.selectF))
+						}
 					}
 				}
 				if scope == "" || e.OldFolderID == scope {
-					changes = append(changes, map[string]any{"id": encMsgID(e.OldFolderID, mailbox.MessageID(e.MessageID)), "@removed": map[string]any{"reason": "deleted"}})
+					oldID := e.OldMessageID
+					if oldID == 0 {
+						oldID = e.MessageID
+					}
+					changes = append(changes, map[string]any{"id": encMsgID(e.OldFolderID, mailbox.MessageID(oldID)), "@removed": map[string]any{"reason": "deleted"}})
 				}
 			}
 		}
-		value = changes
-		delta = nextLink(r, map[string]string{"$deltatoken": encodeToken(map[string]any{"seq": user.Journal().CurrentSeq(), "folder": scope})})
-		// Remove stale skip token from copied query parameters when building delta link.
-		if strings.Contains(delta, "$skiptoken") {
-			delta = strings.Replace(delta, "?$deltatoken", "?$deltatoken", 1)
+		if len(q.order) > 0 && len(changes) > 1 {
+			field := q.order[0].field
+			desc := q.order[0].desc
+			sort.SliceStable(changes, func(i, j int) bool {
+				mi, iok := changes[i].(map[string]any)
+				mj, jok := changes[j].(map[string]any)
+				if !iok || !jok {
+					return iok && !jok
+				}
+				vi, _ := mi[field].(string)
+				vj, _ := mj[field].(string)
+				if vi == vj {
+					return false
+				}
+				if desc {
+					return vi > vj
+				}
+				return vi < vj
+			})
+		}
+		offset := tok.Offset
+		if offset < 0 {
+			offset = 0
+		}
+		if offset > len(changes) {
+			offset = len(changes)
+		}
+		end := offset + q.top
+		if end > len(changes) {
+			end = len(changes)
+		}
+		value = changes[offset:end]
+		if end < len(changes) {
+			nextTok := encodeToken(deltaTokenState{Seq: tok.Seq, Folder: scope, Offset: end})
+			next = deltaURL(r, "$deltatoken", nextTok, true)
+		} else {
+			delta = deltaURL(r, "$deltatoken", encodeToken(deltaTokenState{Seq: snapshotSeq, Folder: scope}), false)
 		}
 	} else {
 		offset := 0
+		baseSeq := user.Journal().CurrentSeq()
 		if q.skipToken != "" {
-			var tok struct {
-				Init   bool `json:"init"`
-				Offset int  `json:"offset"`
-			}
+			var tok deltaSkipState
 			if err := decodeToken(q.skipToken, &tok); err != nil || !tok.Init {
 				writeError(w, http.StatusBadRequest, "InvalidRequest", "invalid skip token")
 				return
 			}
+			if tok.Folder != scope {
+				writeError(w, http.StatusBadRequest, "InvalidRequest", "skip token does not match resource scope")
+				return
+			}
 			offset = tok.Offset
+			if tok.Seq != 0 {
+				baseSeq = tok.Seq
+			}
 		}
 		entries, err := collectMessages(user, scope, &graphQuery{filter: q.filter, order: q.order})
 		if err != nil {
@@ -1096,6 +1223,9 @@ func (s *Server) handleDelta(w http.ResponseWriter, r *http.Request, user *mailb
 			return
 		}
 		total := len(entries)
+		if offset < 0 {
+			offset = 0
+		}
 		if offset > total {
 			offset = total
 		}
@@ -1107,9 +1237,9 @@ func (s *Server) handleDelta(w http.ResponseWriter, r *http.Request, user *mailb
 			value = append(value, project(messageDTO(e.meta, e.content), q.selectF))
 		}
 		if end < total {
-			next = nextLink(r, map[string]string{"$skiptoken": encodeToken(map[string]any{"init": true, "offset": end})})
+			next = deltaURL(r, "$skiptoken", encodeToken(deltaSkipState{Init: true, Offset: end, Seq: baseSeq, Folder: scope}), true)
 		} else {
-			delta = nextLink(r, map[string]string{"$deltatoken": encodeToken(map[string]any{"seq": user.Journal().CurrentSeq(), "folder": scope})})
+			delta = deltaURL(r, "$deltatoken", encodeToken(deltaTokenState{Seq: baseSeq, Folder: scope}), false)
 		}
 	}
 	resp := map[string]any{"value": value}
@@ -1123,8 +1253,13 @@ func (s *Server) handleDelta(w http.ResponseWriter, r *http.Request, user *mailb
 }
 
 func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeError(w, http.StatusRequestEntityTooLarge, "RequestEntityTooLarge", "request body too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "InvalidRequest", "invalid body")
 		return
 	}

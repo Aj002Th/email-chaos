@@ -37,18 +37,18 @@ go test ./... -count=1             # 禁用测试缓存，排查偶发失败时�
 | 包 | 测试文件 | 覆盖内容 |
 |---|---|---|
 | `internal/config` | `config_test.go`, `store_test.go` | 默认值、域深合并、buckets 替换、未知字段拒绝、校验错误聚合、重复域/重复 OAuth client、files TLS 校验、热加载成功/非法回滚/启动期固定字段保留、Watch 轮询重载 |
-| `internal/changes` | `journal_test.go` | 序号单调递增、`Since` 窗口边界、裁剪、`SetLimit`、慢订阅者丢弃与取消、并发 Append/Subscribe |
+| `internal/changes` | `journal_test.go` | 序号单调递增、`Since`/`SinceSeq` 窗口边界与快照、裁剪、`SetLimit`、慢订阅者丢弃与取消、并发 Append/Subscribe |
 | `internal/messagegen` | `messagegen_test.go`, `memory_test.go`, `bench_test.go`, `fuzz_test.go` | 精确字节数（1B–1MB）、确定性、三种 MIME 变体、附件、Envelope/Preview、ReaderAt/chunk、`ParseRaw` roundtrip、fuzz 解析、流式读分配断言、Benchmark |
-| `internal/mailbox` | `mailbox_test.go` | 邮箱规范化、标准文件夹映射、初始邮件稀疏存储与确定性、flags 稀疏覆盖、版本、文件夹 CRUD、Append/Move/Copy/Delete/Expunge、UIDNext 不复用、Journal 事件、无逐封对象断言 |
+| `internal/mailbox` | `mailbox_test.go`, `review_test.go` | 邮箱规范化、标准文件夹映射、初始邮件稀疏存储与确定性、flags 稀疏覆盖与原子 Add/Clear、版本、文件夹 CRUD、Append/Move/Copy/Delete/Expunge、UIDNext 不复用、Journal 事件（含 Moved 的 OldMessageID）、ID 不截断、热加载 change_history 应用到已有用户、无逐封对象断言 |
 | `internal/identity` | `identity_test.go` | 共用密码、空密码、静态 Bearer、用户名 hint、OAuth client_credentials/password/refresh/过期、NTLMv2 验证与篡改/错误密码/NTLMv1 拒绝 |
-| `internal/scheduler` | `scheduler_test.go` | 速率公式、活跃用户去重、Tick 生成、突发 2–10、无活跃不产生、Run 取消退出 |
-| `internal/fault` | `fault_test.go` | pre-auth 拒绝 0 字节、慢问候下界、hang 取消、BeforeCommand 0/1 矩阵与 reset 优先、正文零速率单次写、限速/分段/故障、指标计数 |
+| `internal/scheduler` | `scheduler_test.go`, `review_test.go` | 速率公式、活跃用户去重、Tick 生成、突发 2–10、无活跃不产生、HTTP Touch 活跃 TTL 过期、Run 取消退出 |
+| `internal/fault` | `fault_test.go`, `review_test.go` | pre-auth 拒绝 0 字节、慢问候下界、hang 取消、BeforeCommand 0/1 矩阵与 reset 优先、正文零速率单次写、限速/分段/故障、分段边界（不超 chunk_max）、TLS 底层 TCP 解包、ResponseWriter 限速包装、指标计数 |
 | `internal/tlsutil` | `tlsutil_test.go` | auto 自签证书 SAN/指纹/真实握手、off、files 加载与缺失报错 |
 | `internal/metrics` | `metrics_test.go` | Prometheus 输出名称/标签、gauge/counter、nil receiver 安全 |
-| `internal/imap` | `session_test.go`, `fetch_test.go` | 真实回环 listener + `go-imap/v2` 客户端；登录/列表/选择/STATUS、文件夹/APPEND/STORE/COPY/MOVE/EXPUNGE、不广告 ID 能力并验证 ID 返回 BAD、PLAIN、STARTTLS、PEEK/Partial/SEARCH/UID SEARCH、IDLE 推送、body 限速、command error 注入 |
-| `internal/ews` | `ews_test.go`, `sync_test.go`, `fuzz_test.go` | `httptest` + 手写 SOAP 1.1/1.2 请求；Basic/Bearer、GetFolder/FindFolder/GetItem/FindItem/GetAttachment、SyncFolderHierarchy/SyncFolderItems 与过期状态、Create/Update/Move/Copy/Delete 与文件夹写操作、Subscribe/GetEvents 新邮件流式事件、SOAP XML fuzz |
-| `internal/graph` | `graph_test.go`, `delta_test.go`, `fuzz_test.go` | OAuth 令牌端点与鉴权错误、文件夹 CRUD/childFolders、消息列表/详情/`$value`、`$filter/$select/$top/$skip/$count/$orderby`、附件列表/内容/`$value`、batch 与 20 上限、delta 初始分页/增量/410 过期/@removed、PATCH/DELETE/move、filter parser fuzz |
-| `internal/server` | `server_test.go`, `integration_test.go` | 三协议同时启动/实际地址、admin healthz/metrics/生效配置脱敏、关闭监听与挂起连接、跨协议 MIME 字节一致与状态互通（IMAP/EWS/Graph）、进程内 command.error_rate/pre-auth 拒绝故障矩阵 |
+| `internal/imap` | `session_test.go`, `fetch_test.go`, `review_test.go` | 真实回环 listener + `go-imap/v2` 客户端；登录/列表/选择/STATUS、文件夹/APPEND/STORE/COPY/MOVE/EXPUNGE、不广告 ID 能力并验证 ID 返回 BAD、PLAIN、STARTTLS、PEEK/Partial/SEARCH/UID SEARCH、IDLE 推送、HEADER.FIELDS 根/子部分过滤、EXAMINE 禁止 STORE/EXPUNGE/MOVE、COPY/MOVE 目标 UIDVALIDITY、同邮箱 MOVE 拒绝、body 限速、command error 注入 |
+| `internal/ews` | `ews_test.go`, `sync_test.go`, `fuzz_test.go`, `review_test.go` | `httptest` + 手写 SOAP 1.1/1.2 请求；Basic/Bearer、GetFolder/FindFolder/GetItem/FindItem/GetAttachment（正文/MIME/附件流式 base64 写出）、SyncFolderHierarchy/SyncFolderItems（初始分页、过期状态、移动 tombstone 旧 ItemId）、Create/Update/Move/Copy/Delete 与文件夹写操作、逐项错误、头部注入拒绝、Subscribe/GetEvents 新邮件流式事件与订阅归属、And/Or 过滤、SOAP XML fuzz |
+| `internal/graph` | `graph_test.go`, `delta_test.go`, `fuzz_test.go`, `review_test.go` | OAuth 令牌端点与鉴权错误、文件夹 CRUD/childFolders、消息列表/详情/`$value`、`$filter/$select/$top/$skip/$count/$orderby`、附件列表/内容（contentBytes 流式写出）/`$value`、batch 与 20 上限、delta 初始/增量分页/游标作用域/`$filter`/410 过期/@removed 旧 ID、文件夹与附件路径绑定校验、bodyPreview、头部注入与 8MB 请求上限 413、PATCH/DELETE/move、filter parser fuzz |
+| `internal/server` | `server_test.go`, `integration_test.go`, `review_test.go` | 三协议同时启动/实际地址、admin healthz/metrics/生效配置脱敏、关闭监听与挂起连接、隐式 TLS 不广告 STARTTLS 且可登录、Start 中途失败清理可重启、跨协议 MIME 字节一致与状态互通（IMAP/EWS/Graph）、进程内 command.error_rate/pre-auth 拒绝故障矩阵、HTTP 请求保活调度器、EWS/Graph 响应 body_transfer 限速 |
 | 根包 `main` | `main_test.go` | `version`、未知命令退出 2、`validate`/`profile` 输出与坏配置退出 2、日志不泄露密码 |
 
 ### 2. 黑盒 E2E（`tests/e2e/e2e_test.go`，`//go:build e2e`）
@@ -72,10 +72,10 @@ E2E 不覆盖完整 EWS/Graph 流式/同步矩阵；这些目前由 `internal/ew
 ## 覆盖率现状与缺口
 
 `go test ./... -cover` 的当前结果（会随改动波动）：
-- 较高：`messagegen` ~92%、`changes` ~92%、`identity` ~85%、`tlsutil` ~82%、`mailbox` ~80%、`config` ~78%、`graph` ~75%、`ews` ~71%
-- 偏低：`internal/imap` ~64%、`internal/server` ~64%、`internal/fault` ~58%、`main` ~55%（`serve` 的信号/运行路径主要在 E2E 子进程覆盖，不计入包覆盖率）
+- 较高：`metrics` 100%、`changes` ~92%、`messagegen` ~92%、`scheduler` ~87%、`identity` ~85%、`tlsutil` ~82%、`mailbox` ~80%、`config` ~77%、`server` ~77%、`graph` ~76%、`imap` ~68%、`ews` ~67%
+- 偏低：`internal/fault` ~55%、`main` ~55%（`serve` 的信号/运行路径主要在 E2E 子进程覆盖，不计入包覆盖率）
 
-明确还没充分测的部分：TLS 隐式端口与 files 模式的完整服务启动、EWS NTLM 原始握手/GetEvents 超时心跳的自动化集成、Graph 增量 delta 分页、IMAP 大多数错误分支（BAD/NO）、大附件/内存压力基准、`serve` 的 flag 覆盖与 SIGINT（目前 E2E 用 SIGTERM）。修这些时应按分层补测试，不要用放宽断言的 sleep 掩盖。
+明确还没充分测的部分：TLS `files` 模式的完整服务启动、EWS NTLM 原始握手/GetEvents 超时心跳的自动化集成、IMAP 大多数错误分支（BAD/NO）、EWS/Graph 超大附件 JSON/base64 的端到端内存上限、EWS 响应 shape/排序字段的完整 fidelity、`serve` 的 flag 覆盖与 SIGINT（目前 E2E 用 SIGTERM）。修这些时应按分层补测试，不要用放宽断言的 sleep 掩盖。
 
 ## 手动真实客户端 smoke（可选）
 

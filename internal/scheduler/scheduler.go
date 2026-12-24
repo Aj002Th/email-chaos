@@ -14,6 +14,8 @@ import (
 	"mail-chaos/internal/metrics"
 )
 
+const touchTTL = 30 * time.Second
+
 type Scheduler struct {
 	store *mailbox.Store
 	cfg   *config.Store
@@ -23,6 +25,7 @@ type Scheduler struct {
 
 	mu      sync.Mutex
 	active  map[string]map[string]int
+	touch   map[string]map[string]time.Time
 	nextDue map[string]time.Time
 }
 
@@ -35,7 +38,8 @@ func New(store *mailbox.Store, cfg *config.Store, clock func() time.Time, rng *r
 	}
 	return &Scheduler{
 		store: store, cfg: cfg, clock: clock, rng: rng, obs: obs,
-		active: make(map[string]map[string]int), nextDue: make(map[string]time.Time),
+		active: make(map[string]map[string]int), touch: make(map[string]map[string]time.Time),
+		nextDue: make(map[string]time.Time),
 	}
 }
 
@@ -71,10 +75,58 @@ func (s *Scheduler) Acquire(email string) func() {
 			}
 			if len(users) == 0 {
 				delete(s.active, domain)
-				delete(s.nextDue, domain)
+				if len(s.touch[domain]) == 0 {
+					delete(s.nextDue, domain)
+				}
 			}
 		})
 	}
+}
+
+func (s *Scheduler) Touch(email string) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	domain := domainOf(email)
+	if email == "" {
+		return
+	}
+	now := s.clock()
+	s.mu.Lock()
+	if s.touch[domain] == nil {
+		s.touch[domain] = make(map[string]time.Time)
+	}
+	s.touch[domain][email] = now.Add(touchTTL)
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) pruneTouchLocked(domain string, now time.Time) {
+	users := s.touch[domain]
+	if users == nil {
+		return
+	}
+	for email, until := range users {
+		if !now.Before(until) {
+			delete(users, email)
+		}
+	}
+	if len(users) == 0 {
+		delete(s.touch, domain)
+	}
+}
+
+func (s *Scheduler) activeUsersLocked(domain string, now time.Time) map[string]int {
+	s.pruneTouchLocked(domain, now)
+	users := make(map[string]int, len(s.active[domain])+len(s.touch[domain]))
+	for email, n := range s.active[domain] {
+		if n > 0 {
+			users[email] = n
+		}
+	}
+	for email := range s.touch[domain] {
+		if _, ok := users[email]; !ok {
+			users[email] = 1
+		}
+	}
+	return users
 }
 
 func effectiveRate(profile config.Profile, active int) float64 {
@@ -95,7 +147,8 @@ func (s *Scheduler) EffectiveRate(domain string) float64 {
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return effectiveRate(s.cfg.ProfileFor(domain), len(s.active[domain]))
+	users := s.activeUsersLocked(domain, s.clock())
+	return effectiveRate(s.cfg.ProfileFor(domain), len(users))
 }
 
 // Tick immediately generates a due tick for each active domain (used by tests).
@@ -106,8 +159,17 @@ func (s *Scheduler) Tick(now time.Time) {
 func (s *Scheduler) advance(now time.Time, immediate bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for domain, users := range s.active {
+	domains := make(map[string]bool, len(s.active)+len(s.touch))
+	for domain := range s.active {
+		domains[domain] = true
+	}
+	for domain := range s.touch {
+		domains[domain] = true
+	}
+	for domain := range domains {
+		users := s.activeUsersLocked(domain, now)
 		if len(users) == 0 {
+			delete(s.nextDue, domain)
 			continue
 		}
 		profile := s.cfg.ProfileFor(domain)

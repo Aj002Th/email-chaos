@@ -3,6 +3,7 @@ package fault
 
 import (
 	"context"
+	"crypto/tls"
 	"math/rand/v2"
 	"net"
 	"time"
@@ -84,6 +85,9 @@ func findTCP(conn net.Conn) *net.TCPConn {
 	}
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		return tcp
+	}
+	if tc, ok := conn.(*tls.Conn); ok {
+		return findTCP(tc.NetConn())
 	}
 	if c, ok := conn.(*Conn); ok {
 		return findTCP(c.Conn)

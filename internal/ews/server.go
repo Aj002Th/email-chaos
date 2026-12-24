@@ -40,18 +40,23 @@ type Server struct {
 	obs    *metrics.Registry
 	logger *slog.Logger
 
-	mu       sync.Mutex
-	ntlm     map[string]*identity.NTLMState
-	authByIP map[string]string
-	subs     map[string]*subscription
+	mu   sync.Mutex
+	ntlm map[string]ntlmEntry
+	subs map[string]*subscription
 
 	EventHeartbeat time.Duration
 }
 
+type ntlmEntry struct {
+	state   *identity.NTLMState
+	expires time.Time
+}
+
 type subscription struct {
-	id     string
-	email  string
-	cancel func()
+	id      string
+	email   string
+	expires time.Time
+	cancel  func()
 }
 
 func New(cfg *config.Store, ms *mailbox.Store, id *identity.Service, sched *scheduler.Scheduler, obs *metrics.Registry, logger *slog.Logger) *Server {
@@ -60,7 +65,7 @@ func New(cfg *config.Store, ms *mailbox.Store, id *identity.Service, sched *sche
 	}
 	return &Server{
 		cfg: cfg, ms: ms, id: id, sched: sched, obs: obs, logger: logger,
-		ntlm: make(map[string]*identity.NTLMState), authByIP: make(map[string]string),
+		ntlm: make(map[string]ntlmEntry),
 		subs: make(map[string]*subscription), EventHeartbeat: 15 * time.Second,
 	}
 }
@@ -212,12 +217,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := s.ms.GetOrCreate(email)
-	release := s.sched.Acquire(email)
-	defer release()
-	if s.obs != nil {
-		s.obs.IncActive("ews", 1)
-		defer s.obs.IncActive("ews", -1)
-	}
+	s.sched.Touch(email)
 	fc := fault.ConnFromContext(r.Context())
 	if fc != nil {
 		fc.SetProfileGetter(func() config.Profile { return user.Profile() })
@@ -260,7 +260,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if action == "GetEvents" {
-		s.opGetEvents(w, r, actionNode, user, cfg)
+		s.opGetEvents(w, r, actionNode, user, email, cfg)
 		return
 	}
 	var response string
@@ -270,11 +270,19 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case "FindFolder":
 		response = s.opFindFolder(actionNode, user)
 	case "GetItem":
-		response = s.opGetItem(actionNode, user)
+		s.writeGetItemResponse(w, r, actionNode, user, soap12, cfg, fc)
+		if s.obs != nil {
+			s.obs.IncCommand("ews", "ok")
+		}
+		return
 	case "FindItem":
 		response = s.opFindItem(actionNode, user)
 	case "GetAttachment":
-		response = s.opGetAttachment(actionNode, user)
+		s.writeGetAttachmentResponse(w, r, actionNode, user, soap12, cfg, fc)
+		if s.obs != nil {
+			s.obs.IncCommand("ews", "ok")
+		}
+		return
 	case "GetPasswordExpirationDate":
 		response = fmt.Sprintf(`<m:GetPasswordExpirationDateResponse><m:PasswordExpirationDate>%s</m:PasswordExpirationDate></m:GetPasswordExpirationDateResponse>`, time.Now().UTC().AddDate(1, 0, 0).Format(time.RFC3339))
 	case "SyncFolderHierarchy":
@@ -284,7 +292,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case "Subscribe":
 		response = s.opSubscribe(actionNode, user, email)
 	case "Unsubscribe":
-		response = s.opUnsubscribe(actionNode)
+		response = s.opUnsubscribe(actionNode, email)
 	case "CreateFolder", "UpdateFolder", "DeleteFolder":
 		response = s.opFolderWrite(action, actionNode, user)
 	case "CreateItem", "UpdateItem", "MoveItem", "CopyItem", "DeleteItem":
@@ -314,13 +322,20 @@ func (s *Server) writeSOAP(w http.ResponseWriter, r *http.Request, soap12 bool, 
 	_, _ = io.WriteString(w, body)
 }
 
-func soapEnvelope(soap12 bool, version, body string) string {
+func soapEnvelopeParts(soap12 bool, version string) (string, string) {
 	ns, prefix := nsSoap11, "s"
 	if soap12 {
 		ns = nsSoap12
 	}
-	return fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><%s:Envelope xmlns:%s="%s" xmlns:h="%s" xmlns:m="%s" xmlns:t="%s"><%s:Header><h:ServerVersionInfo MajorVersion="15" MinorVersion="1" MajorBuildNumber="0" MinorBuildNumber="0" Version="%s"/></%s:Header><%s:Body>%s</%s:Body></%s:Envelope>`,
-		prefix, prefix, ns, nsTypes, nsMsgs, nsTypes, prefix, esc(version), prefix, prefix, body, prefix, prefix)
+	open := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><%s:Envelope xmlns:%s="%s" xmlns:h="%s" xmlns:m="%s" xmlns:t="%s"><%s:Header><h:ServerVersionInfo MajorVersion="15" MinorVersion="1" MajorBuildNumber="0" MinorBuildNumber="0" Version="%s"/></%s:Header><%s:Body>`,
+		prefix, prefix, ns, nsTypes, nsMsgs, nsTypes, prefix, esc(version), prefix, prefix)
+	closeTag := fmt.Sprintf(`</%s:Body></%s:Envelope>`, prefix, prefix)
+	return open, closeTag
+}
+
+func soapEnvelope(soap12 bool, version, body string) string {
+	open, closeTag := soapEnvelopeParts(soap12, version)
+	return open + body + closeTag
 }
 
 func soapFault(soap12 bool, code, message string) string {
@@ -342,12 +357,6 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, b
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	connectKey := r.RemoteAddr
 	if auth == "" {
-		s.mu.Lock()
-		email, ok := s.authByIP[connectKey]
-		s.mu.Unlock()
-		if ok {
-			return email, true
-		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="EWS", NTLM`)
 		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return "", false
@@ -391,29 +400,39 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, b
 				s.unauthorized(w)
 				return "", false
 			}
+			now := time.Now()
 			s.mu.Lock()
-			s.ntlm[connectKey] = state
+			for key, ent := range s.ntlm {
+				if now.After(ent.expires) {
+					delete(s.ntlm, key)
+				}
+			}
+			if len(s.ntlm) >= 1024 {
+				// Bound memory from abandoned NTLM handshakes.
+				for key := range s.ntlm {
+					delete(s.ntlm, key)
+					break
+				}
+			}
+			s.ntlm[connectKey] = ntlmEntry{state: state, expires: now.Add(time.Minute)}
 			s.mu.Unlock()
 			w.Header().Set("WWW-Authenticate", "NTLM "+base64.StdEncoding.EncodeToString(challenge))
 			http.Error(w, "NTLM challenge", http.StatusUnauthorized)
 			return "", false
 		case 3:
 			s.mu.Lock()
-			state := s.ntlm[connectKey]
+			ent, ok := s.ntlm[connectKey]
 			delete(s.ntlm, connectKey)
 			s.mu.Unlock()
-			if state == nil {
+			if !ok || time.Now().After(ent.expires) {
 				s.unauthorized(w)
 				return "", false
 			}
-			ident, err := s.id.FinishNTLM(state, raw)
+			ident, err := s.id.FinishNTLM(ent.state, raw)
 			if err != nil {
 				s.unauthorized(w)
 				return "", false
 			}
-			s.mu.Lock()
-			s.authByIP[connectKey] = ident.Email
-			s.mu.Unlock()
 			return ident.Email, true
 		default:
 			s.unauthorized(w)

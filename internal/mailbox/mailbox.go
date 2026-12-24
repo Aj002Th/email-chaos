@@ -93,7 +93,29 @@ func NewStore(cfg *config.Store, clock func() time.Time, obs *metrics.Registry) 
 	if clock == nil {
 		clock = time.Now
 	}
-	return &Store{cfg: cfg, clock: clock, obs: obs, users: make(map[string]*User)}
+	s := &Store{cfg: cfg, clock: clock, obs: obs, users: make(map[string]*User)}
+	if cfg != nil {
+		cfg.OnReload(func(c config.Config) {
+			s.SetChangeHistory(c.Mailbox.ChangeHistory)
+		})
+	}
+	return s
+}
+
+// SetChangeHistory applies a new journal retention limit to all existing users.
+func (s *Store) SetChangeHistory(limit int) {
+	if limit < 1 {
+		limit = 1
+	}
+	s.mu.Lock()
+	users := make([]*User, 0, len(s.users))
+	for _, u := range s.users {
+		users = append(users, u)
+	}
+	s.mu.Unlock()
+	for _, u := range users {
+		u.journal.SetLimit(limit)
+	}
 }
 
 func (s *Store) GetOrCreate(email string) *User {
@@ -459,10 +481,17 @@ func (u *User) initialSize(folderID string, uid uint32) int64 {
 	p := u.Profile().InitialMail
 	h := mix64(u.seed, hashString(folderID), uint64(uid), 0x73697a65)
 	if p.MailSizeMax <= p.MailSizeMin {
+		if p.MailSizeMin < 1 {
+			return 1
+		}
 		return int64(p.MailSizeMin)
 	}
 	span := uint64(p.MailSizeMax - p.MailSizeMin + 1)
-	return int64(p.MailSizeMin) + int64(h%span)
+	size := int64(p.MailSizeMin) + int64(h%span)
+	if size < 1 {
+		size = 1
+	}
+	return size
 }
 
 func (u *User) initialMeta(st *folderState, uid uint32) (MessageMeta, messagegen.Message) {
@@ -492,7 +521,7 @@ func (u *User) initialMeta(st *folderState, uid uint32) (MessageMeta, messagegen
 		UID:            uid,
 		Flags:          ov.flags,
 		InternalDate:   date,
-		Size:           size,
+		Size:           content.Size(),
 		Version:        version,
 		Envelope:       content.Envelope(),
 		HasAttachments: len(content.Attachments()) > 0,
@@ -507,19 +536,45 @@ func (u *User) Iterate(folderID string, fn func(MessageMeta) bool) error {
 		u.mu.Unlock()
 		return ErrFolderNotFound
 	}
-	var metas []MessageMeta
-	for uid := uint32(1); uid <= uint32(st.initialCount); uid++ {
-		if st.overrides[uid].deleted {
-			continue
-		}
-		m, _ := u.initialMeta(st, uid)
-		metas = append(metas, m)
-	}
+	initialCount := st.initialCount
+	// Copy the compact appended slice and release the lock; initial messages are
+	// materialized in bounded batches so large sparse mailboxes do not allocate
+	// every metadata object up front.
+	appended := make([]MessageMeta, len(st.appended))
 	for i := range st.appended {
-		metas = append(metas, st.appended[i].meta)
+		appended[i] = st.appended[i].meta
 	}
+	folderIDLocal := folderID
 	u.mu.Unlock()
-	for _, m := range metas {
+
+	const batch = 256
+	for start := 0; start < initialCount; start += batch {
+		end := start + batch
+		if end > initialCount {
+			end = initialCount
+		}
+		metas := make([]MessageMeta, 0, end-start)
+		u.mu.Lock()
+		for uid := uint32(start + 1); uid <= uint32(end); uid++ {
+			st, ok := u.folders[folderIDLocal]
+			if !ok {
+				u.mu.Unlock()
+				return ErrFolderNotFound
+			}
+			if st.overrides[uid].deleted {
+				continue
+			}
+			m, _ := u.initialMeta(st, uid)
+			metas = append(metas, m)
+		}
+		u.mu.Unlock()
+		for _, m := range metas {
+			if !fn(m) {
+				return nil
+			}
+		}
+	}
+	for _, m := range appended {
 		if !fn(m) {
 			break
 		}
@@ -560,7 +615,7 @@ func (u *User) MessageByUID(folderID string, uid uint32) (MessageMeta, messagege
 func (u *User) MessageByID(id MessageID) (MessageMeta, messagegen.Message, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if id > 0 && id < 1<<63 {
+	if id > 0 && id <= MessageID(^uint32(0)) {
 		if st, ok := u.initialLookupLocked("inbox", uint32(id)); ok {
 			m, c := u.initialMeta(st, uint32(id))
 			return m, c, nil
@@ -650,6 +705,20 @@ func (u *User) AddGeneratedInbox(size int64, date time.Time) (MessageMeta, error
 }
 
 func (u *User) SetFlags(folderID string, uid uint32, flags Flags) (MessageMeta, error) {
+	return u.updateFlags(folderID, uid, func(Flags) Flags { return flags }, true)
+}
+
+// AddFlags atomically adds flags without overwriting concurrent flag changes.
+func (u *User) AddFlags(folderID string, uid uint32, flags Flags) (MessageMeta, error) {
+	return u.updateFlags(folderID, uid, func(cur Flags) Flags { return cur | flags }, false)
+}
+
+// ClearFlags atomically removes flags without overwriting concurrent flag changes.
+func (u *User) ClearFlags(folderID string, uid uint32, flags Flags) (MessageMeta, error) {
+	return u.updateFlags(folderID, uid, func(cur Flags) Flags { return cur &^ flags }, false)
+}
+
+func (u *User) updateFlags(folderID string, uid uint32, mutate func(Flags) Flags, force bool) (MessageMeta, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	st, ok := u.folders[folderID]
@@ -658,12 +727,17 @@ func (u *User) SetFlags(folderID string, uid uint32, flags Flags) (MessageMeta, 
 	}
 	if st, ok := u.initialLookupLocked(folderID, uid); ok {
 		ov := st.overrides[uid]
+		next := mutate(ov.flags)
+		if !force && next == ov.flags {
+			meta, _ := u.initialMeta(st, uid)
+			return meta, nil
+		}
 		version := ov.version
 		if version == 0 {
 			version = 1
 		}
 		version++
-		ov.flags = flags
+		ov.flags = next
 		ov.version = version
 		st.overrides[uid] = ov
 		meta, _ := u.initialMeta(st, uid)
@@ -673,7 +747,11 @@ func (u *User) SetFlags(folderID string, uid uint32, flags Flags) (MessageMeta, 
 	for i := range st.appended {
 		if st.appended[i].meta.UID == uid {
 			m := &st.appended[i].meta
-			m.Flags = flags
+			next := mutate(m.Flags)
+			if !force && next == m.Flags {
+				return *m, nil
+			}
+			m.Flags = next
 			m.Version++
 			u.journal.Append(changes.Entry{Kind: changes.MailUpdated, FolderID: folderID, MessageID: uint64(m.ID), UID: uid, Version: m.Version, Flags: uint32(m.Flags)})
 			return *m, nil
@@ -760,7 +838,7 @@ func (u *User) appendMovedLocked(dst *folderState, old MessageMeta, content mess
 	dst.appended = append(dst.appended, appendedMessage{meta: meta, content: content})
 	u.journal.Append(changes.Entry{
 		Kind: changes.MailMoved, FolderID: dst.folder.ID, MessageID: uint64(meta.ID), UID: meta.UID,
-		OldFolderID: old.FolderID, OldUID: old.UID, Version: meta.Version, Flags: uint32(meta.Flags),
+		OldFolderID: old.FolderID, OldMessageID: uint64(old.ID), OldUID: old.UID, Version: meta.Version, Flags: uint32(meta.Flags),
 	})
 	if u.store.obs != nil {
 		u.store.obs.AddMessages(string(dst.folder.Kind), 1)

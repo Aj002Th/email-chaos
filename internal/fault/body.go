@@ -44,16 +44,32 @@ func (w *bodyWriter) Write(p []byte) (int, error) {
 	written := 0
 	for len(p) > 0 {
 		var n int
-		if len(p) <= maxChunk {
-			n = len(p)
+		rem := len(p)
+		if rem <= maxChunk {
+			n = rem
 		} else {
-			n = RandInt(minChunk, maxChunk)
-			if rem := len(p) - n; rem > 0 && rem < minChunk {
-				n = len(p) - minChunk
-				if n < minChunk || n > maxChunk {
-					n = len(p)
-				}
+			// Pick a chunk in [minChunk, maxChunk] while leaving either no
+			// remainder or at least minChunk for the next chunk when possible.
+			lower, upper := minChunk, maxChunk
+			if upper > rem-minChunk {
+				upper = rem - minChunk
 			}
+			if upper >= lower {
+				n = RandInt(lower, upper)
+			} else {
+				// Impossible to keep the final remainder >= minChunk; emit a
+				// full max-sized chunk and let the final short chunk end the write.
+				n = maxChunk
+			}
+		}
+		if n < 1 {
+			n = 1
+		}
+		if n > maxChunk {
+			n = maxChunk
+		}
+		if n > len(p) {
+			n = len(p)
 		}
 		if w.conn.rollNetwork(w.profile) {
 			return written, net.ErrClosed

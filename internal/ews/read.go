@@ -114,24 +114,64 @@ func (s *Server) opFindFolder(actionNode *xmlNode, user *mailbox.User) string {
 	folders := user.Folders()
 	var filtered []mailbox.Folder
 	if parent := actionNode.find("ParentFolderIds"); parent != nil {
-		if pf, err := resolveFolderRef(user, parent); err == nil {
+		pf, err := resolveFolderRef(user, parent)
+		if err != nil {
+			return itemResponseError("FindFolder", "ErrorFolderNotFound", "folder not found")
+		}
+		deep := false
+		if tr := actionNode.find("Traversal"); tr != nil && strings.EqualFold(tr.text(), "Deep") {
+			deep = true
+		}
+		if deep {
+			seen := map[string]bool{pf.ID: true}
+			changed := true
+			for changed {
+				changed = false
+				for _, f := range folders {
+					if !seen[f.ID] && seen[f.ParentID] {
+						seen[f.ID] = true
+						filtered = append(filtered, f)
+						changed = true
+					}
+				}
+			}
+		} else {
 			for _, f := range folders {
 				if f.ParentID == pf.ID {
 					filtered = append(filtered, f)
 				}
 			}
 		}
-	}
-	if filtered == nil {
+	} else {
 		filtered = folders
 	}
 	var body strings.Builder
-	for _, f := range filtered {
+	total := len(filtered)
+	offset, maxEntries := 0, total
+	if p := actionNode.find("IndexedPageFolderView"); p != nil {
+		if v, err := strconv.Atoi(p.Attr["Offset"]); err == nil && v >= 0 {
+			offset = v
+		}
+		if v, err := strconv.Atoi(p.Attr["MaxEntriesReturned"]); err == nil && v >= 0 {
+			maxEntries = v
+		}
+	}
+	if offset > total {
+		offset = total
+	}
+	end := offset + maxEntries
+	if end > total {
+		end = total
+	}
+	for _, f := range filtered[offset:end] {
 		body.WriteString(folderXML(user, f))
 	}
 	last := "true"
+	if end < total {
+		last = "false"
+	}
 	return fmt.Sprintf(`<m:FindFolderResponse><m:ResponseMessages><m:FindFolderResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:RootFolder TotalItemsInView="%d" IncludesLastItemInRange="%s"><t:Folders>%s</t:Folders></m:RootFolder></m:FindFolderResponseMessage></m:ResponseMessages></m:FindFolderResponse>`,
-		len(filtered), last, body.String())
+		total, last, body.String())
 }
 
 func partText(content messagegen.Message, contentType string) string {
@@ -238,14 +278,31 @@ func (s *Server) opGetItem(actionNode *xmlNode, user *mailbox.User) string {
 	return `<m:GetItemResponse><m:ResponseMessages>` + messages.String() + `</m:ResponseMessages></m:GetItemResponse>`
 }
 
+func equalMetaSort(a, b mailbox.MessageMeta, field string) bool {
+	switch {
+	case strings.Contains(field, "Subject"):
+		return a.Envelope.Subject == b.Envelope.Subject
+	case strings.Contains(field, "From"):
+		return a.Envelope.From == b.Envelope.From
+	case strings.Contains(field, "Size"):
+		return a.Size == b.Size
+	default:
+		return a.InternalDate.Equal(b.InternalDate)
+	}
+}
+
 func (s *Server) opFindItem(actionNode *xmlNode, user *mailbox.User) string {
-	folder, err := resolveFolderRef(user, actionNode.find("ParentFolderIds"))
-	if err != nil {
-		if inbox, ok := user.StandardFolder(mailbox.FolderInbox); ok {
-			folder = inbox
-		} else {
+	var folder mailbox.Folder
+	if parent := actionNode.find("ParentFolderIds"); parent != nil {
+		f, err := resolveFolderRef(user, parent)
+		if err != nil {
 			return itemResponseError("FindItem", "ErrorFolderNotFound", "folder not found")
 		}
+		folder = f
+	} else if inbox, ok := user.StandardFolder(mailbox.FolderInbox); ok {
+		folder = inbox
+	} else {
+		return itemResponseError("FindItem", "ErrorFolderNotFound", "folder not found")
 	}
 	var metas []mailbox.MessageMeta
 	_ = user.Iterate(folder.ID, func(m mailbox.MessageMeta) bool { metas = append(metas, m); return true })
@@ -264,11 +321,28 @@ func (s *Server) opFindItem(actionNode *xmlNode, user *mailbox.User) string {
 	}
 	if sortNode := actionNode.find("SortOrder"); sortNode != nil {
 		if fo := sortNode.find("FieldOrder"); fo != nil {
-			if order := fo.Attr["Order"]; strings.EqualFold(order, "Descending") {
-				sort.Slice(metas, func(i, j int) bool { return metas[i].InternalDate.After(metas[j].InternalDate) })
-			} else {
-				sort.Slice(metas, func(i, j int) bool { return metas[i].InternalDate.Before(metas[j].InternalDate) })
+			field := ""
+			if f := fo.find("FieldURI"); f != nil {
+				field = f.Attr["FieldURI"]
 			}
+			desc := strings.EqualFold(fo.Attr["Order"], "Descending")
+			sort.SliceStable(metas, func(i, j int) bool {
+				var less bool
+				switch {
+				case strings.Contains(field, "Subject"):
+					less = metas[i].Envelope.Subject < metas[j].Envelope.Subject
+				case strings.Contains(field, "From"):
+					less = metas[i].Envelope.From < metas[j].Envelope.From
+				case strings.Contains(field, "Size"):
+					less = metas[i].Size < metas[j].Size
+				default:
+					less = metas[i].InternalDate.Before(metas[j].InternalDate)
+				}
+				if desc {
+					return !less && !equalMetaSort(metas[i], metas[j], field)
+				}
+				return less
+			})
 		}
 	}
 	total := len(metas)
@@ -306,68 +380,103 @@ func (s *Server) opFindItem(actionNode *xmlNode, user *mailbox.User) string {
 }
 
 func matchesRestriction(meta mailbox.MessageMeta, content messagegen.Message, restriction *xmlNode) bool {
-	for _, op := range []string{"IsEqualTo", "IsNotEqualTo", "IsGreaterThan", "IsGreaterThanOrEqualTo", "IsLessThan", "IsLessThanOrEqualTo", "Contains"} {
-		if n := restriction.find(op); n != nil {
-			field := ""
-			if f := n.find("FieldURI"); f != nil {
-				field = f.Attr["FieldURI"]
-			}
-			value := ""
-			if v := n.find("FieldValue"); v != nil {
-				value = v.text()
-			}
-			var actual string
-			switch {
-			case strings.Contains(field, "IsRead"):
-				if meta.Flags&mailbox.FlagSeen != 0 {
-					actual = "true"
-				} else {
-					actual = "false"
-				}
-			case strings.Contains(field, "HasAttachments"):
-				actual = strconv.FormatBool(len(content.Attachments()) > 0)
-			case strings.Contains(field, "DateTimeReceived"):
-				actual = meta.InternalDate.UTC().Format(time.RFC3339)
-			case strings.Contains(field, "Subject"):
-				actual = meta.Envelope.Subject
-			case strings.Contains(field, "From"):
-				actual = meta.Envelope.From
-			default:
-				actual = ""
-			}
-			switch op {
-			case "IsEqualTo":
-				if strings.EqualFold(actual, value) {
-					return true
-				}
-			case "IsNotEqualTo":
-				if !strings.EqualFold(actual, value) {
-					return true
-				}
-			case "Contains":
-				if strings.Contains(strings.ToLower(actual), strings.ToLower(value)) {
-					return true
-				}
-			case "IsGreaterThan", "IsGreaterThanOrEqualTo", "IsLessThan", "IsLessThanOrEqualTo":
-				if fieldTime, err1 := time.Parse(time.RFC3339, actual); err1 == nil {
-					if want, err2 := time.Parse(time.RFC3339, value); err2 == nil {
-						switch op {
-						case "IsGreaterThan":
-							return fieldTime.After(want)
-						case "IsGreaterThanOrEqualTo":
-							return !fieldTime.Before(want)
-						case "IsLessThan":
-							return fieldTime.Before(want)
-						case "IsLessThanOrEqualTo":
-							return !fieldTime.After(want)
-						}
-					}
-				}
-			}
+	if restriction == nil {
+		return true
+	}
+	for _, child := range restriction.Children {
+		if !matchesRestrictionNode(meta, content, child) {
 			return false
 		}
 	}
 	return true
+}
+
+func matchesRestrictionNode(meta mailbox.MessageMeta, content messagegen.Message, n *xmlNode) bool {
+	if n == nil {
+		return true
+	}
+	switch strings.ToLower(n.Name) {
+	case "and":
+		for _, c := range n.Children {
+			if !matchesRestrictionNode(meta, content, c) {
+				return false
+			}
+		}
+		return true
+	case "or":
+		if len(n.Children) == 0 {
+			return false
+		}
+		for _, c := range n.Children {
+			if matchesRestrictionNode(meta, content, c) {
+				return true
+			}
+		}
+		return false
+	case "not":
+		if len(n.Children) == 0 {
+			return false
+		}
+		return !matchesRestrictionNode(meta, content, n.Children[0])
+	case "isequalto", "isnotequalto", "isgreaterthan", "isgreaterthanorequalto", "islessthan", "islessthanorequalto", "contains":
+	default:
+		return true
+	}
+	field := ""
+	if f := n.find("FieldURI"); f != nil {
+		field = f.Attr["FieldURI"]
+	}
+	value := ""
+	if v := n.find("FieldValue"); v != nil {
+		value = v.text()
+	} else if v := n.find("Constant"); v != nil {
+		value = v.text()
+	}
+	var actual string
+	switch {
+	case strings.Contains(field, "IsRead"):
+		if meta.Flags&mailbox.FlagSeen != 0 {
+			actual = "true"
+		} else {
+			actual = "false"
+		}
+	case strings.Contains(field, "HasAttachments"):
+		actual = strconv.FormatBool(len(content.Attachments()) > 0)
+	case strings.Contains(field, "DateTimeReceived"):
+		actual = meta.InternalDate.UTC().Format(time.RFC3339)
+	case strings.Contains(field, "Subject"):
+		actual = meta.Envelope.Subject
+	case strings.Contains(field, "From"):
+		actual = meta.Envelope.From
+	default:
+		actual = ""
+	}
+	op := strings.ToLower(n.Name)
+	switch op {
+	case "isequalto":
+		return strings.EqualFold(actual, value)
+	case "isnotequalto":
+		return !strings.EqualFold(actual, value)
+	case "contains":
+		return strings.Contains(strings.ToLower(actual), strings.ToLower(value))
+	case "isgreaterthan", "isgreaterthanorequalto", "islessthan", "islessthanorequalto":
+		fieldTime, err1 := time.Parse(time.RFC3339, actual)
+		want, err2 := time.Parse(time.RFC3339, value)
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		switch op {
+		case "isgreaterthan":
+			return fieldTime.After(want)
+		case "isgreaterthanorequalto":
+			return !fieldTime.Before(want)
+		case "islessthan":
+			return fieldTime.Before(want)
+		case "islessthanorequalto":
+			return !fieldTime.After(want)
+		}
+	}
+	return false
 }
 
 func (s *Server) opGetAttachment(actionNode *xmlNode, user *mailbox.User) string {

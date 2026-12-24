@@ -66,15 +66,24 @@ type connSet struct {
 }
 
 func newConnSet() *connSet { return &connSet{conns: make(map[net.Conn]bool)} }
-func (c *connSet) state(conn net.Conn, state http.ConnState) {
+func (c *connSet) state(conn net.Conn, state http.ConnState) (added, removed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch state {
-	case http.StateNew, http.StateActive, http.StateIdle:
+	case http.StateNew:
+		if !c.conns[conn] {
+			c.conns[conn] = true
+			added = true
+		}
+	case http.StateActive, http.StateIdle:
 		c.conns[conn] = true
 	case http.StateClosed, http.StateHijacked:
-		delete(c.conns, conn)
+		if c.conns[conn] {
+			delete(c.conns, conn)
+			removed = true
+		}
 	}
+	return added, removed
 }
 func (c *connSet) closeAll() {
 	c.mu.Lock()
@@ -100,11 +109,42 @@ func (s *Server) Start(ctx context.Context) (Endpoints, error) {
 	sched := scheduler.New(ms, s.cfg, now, nil, s.obs)
 	var eps Endpoints
 	cleanup := func() {
-		cancel()
+		if cancel != nil {
+			cancel()
+		}
+		for _, cs := range s.connSets {
+			cs.closeAll()
+		}
 		for _, ln := range s.lsns {
 			_ = ln.Close()
 		}
+		if s.imapSrv != nil {
+			_ = s.imapSrv.Close()
+		}
+		if s.imapSrvTLS != nil {
+			_ = s.imapSrvTLS.Close()
+		}
+		if s.adminSrv != nil {
+			_ = s.adminSrv.Close()
+		}
+		for _, hs := range s.httpSrvs {
+			_ = hs.Close()
+		}
+		s.cancel = nil
 		s.lsns = nil
+		s.httpSrvs = nil
+		s.adminSrv = nil
+		s.connSets = nil
+		s.imapSrv = nil
+		s.imapSrvTLS = nil
+		s.started = false
+		for {
+			select {
+			case <-s.errCh:
+			default:
+				return
+			}
+		}
 	}
 
 	// IMAP plain listener.
@@ -148,11 +188,10 @@ func (s *Server) Start(ctx context.Context) (Endpoints, error) {
 			return Endpoints{}, err
 		}
 		eps.IMAPImplicitTLS = raw.Addr().String()
-		wrapped := fault.NewListener(raw, "imap", func() config.Profile { return s.cfg.ProfileFor("") }, s.obs)
-		tlsLn := tls.NewListener(wrapped, tlsCfg)
+		tlsLn := tls.NewListener(raw, tlsCfg)
 		s.lsns = append(s.lsns, raw)
 		s.logger.Info("listening", "protocol", "imap-tls", "addr", eps.IMAPImplicitTLS, "tls_fingerprint", fp)
-		imapTLSSrv, err := imap.New(s.cfg, ms, id, sched, s.obs, s.logger)
+		imapTLSSrv, err := imap.NewImplicitTLS(s.cfg, ms, id, sched, s.obs, s.logger)
 		if err != nil {
 			cleanup()
 			return Endpoints{}, err
@@ -200,7 +239,17 @@ func (s *Server) Start(ctx context.Context) (Endpoints, error) {
 				}
 				return ctx
 			},
-			ConnState: func(c net.Conn, st http.ConnState) { cs.state(c, st) },
+			ConnState: func(c net.Conn, st http.ConnState) {
+				added, removed := cs.state(c, st)
+				if s.obs != nil {
+					if added {
+						s.obs.IncActive(proto, 1)
+					}
+					if removed {
+						s.obs.IncActive(proto, -1)
+					}
+				}
+			},
 		}
 		s.httpSrvs = append(s.httpSrvs, hs)
 		s.lsns = append(s.lsns, ln)

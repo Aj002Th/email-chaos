@@ -35,6 +35,16 @@ type Server struct {
 }
 
 func New(cfg *config.Store, ms *mailbox.Store, id *identity.Service, sched *scheduler.Scheduler, obs *metrics.Registry, logger *slog.Logger) (*Server, error) {
+	return newServer(cfg, ms, id, sched, obs, logger, true)
+}
+
+// NewImplicitTLS creates a server for an implicit-TLS listener. STARTTLS is
+// never advertised there because the connection is already encrypted.
+func NewImplicitTLS(cfg *config.Store, ms *mailbox.Store, id *identity.Service, sched *scheduler.Scheduler, obs *metrics.Registry, logger *slog.Logger) (*Server, error) {
+	return newServer(cfg, ms, id, sched, obs, logger, false)
+}
+
+func newServer(cfg *config.Store, ms *mailbox.Store, id *identity.Service, sched *scheduler.Scheduler, obs *metrics.Registry, logger *slog.Logger, allowStartTLS bool) (*Server, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -43,7 +53,7 @@ func New(cfg *config.Store, ms *mailbox.Store, id *identity.Service, sched *sche
 	if err != nil {
 		return nil, err
 	}
-	if !cur.Protocols.IMAP.StartTLS {
+	if !allowStartTLS || !cur.Protocols.IMAP.StartTLS {
 		tlsCfg = nil
 	}
 	caps := imap.CapSet{
@@ -551,8 +561,18 @@ func selectedBySet(set imap.NumSet, seq uint32, uid uint32) bool {
 	}
 }
 
+func (s *Session) requireWritable() error {
+	if s.readOnly {
+		return &imap.Error{Type: imap.StatusResponseTypeNo, Text: "mailbox is read-only"}
+	}
+	return nil
+}
+
 func (s *Session) Expunge(w *imapserver.ExpungeWriter, uids *imap.UIDSet) error {
 	if err := s.gate(); err != nil {
+		return err
+	}
+	if err := s.requireWritable(); err != nil {
 		return err
 	}
 	metas, err := s.selectedMessages()
@@ -599,6 +619,9 @@ func (s *Session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *im
 	if err := s.gate(); err != nil {
 		return err
 	}
+	if err := s.requireWritable(); err != nil {
+		return err
+	}
 	metas, err := s.selectedMessages()
 	if err != nil {
 		return err
@@ -609,16 +632,18 @@ func (s *Session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *im
 		if !selectedBySet(numSet, seq, m.UID) {
 			continue
 		}
-		newFlags := m.Flags
+		var updated mailbox.MessageMeta
+		var err error
 		switch flags.Op {
 		case imap.StoreFlagsSet:
-			newFlags = incoming
+			updated, err = s.user.SetFlags(s.selectedID, m.UID, incoming)
 		case imap.StoreFlagsAdd:
-			newFlags |= incoming
+			updated, err = s.user.AddFlags(s.selectedID, m.UID, incoming)
 		case imap.StoreFlagsDel:
-			newFlags &^= incoming
+			updated, err = s.user.ClearFlags(s.selectedID, m.UID, incoming)
+		default:
+			return &imap.Error{Type: imap.StatusResponseTypeNo, Text: "unsupported store operation"}
 		}
-		updated, err := s.user.SetFlags(s.selectedID, m.UID, newFlags)
 		if err != nil {
 			return mapMailboxErr(err)
 		}
@@ -637,8 +662,7 @@ func (s *Session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) 
 	if err := s.gate(); err != nil {
 		return nil, err
 	}
-	src, err := s.resolveSelected()
-	if err != nil {
+	if _, err := s.resolveSelected(); err != nil {
 		return nil, err
 	}
 	dst, err := s.resolveFolder(dest)
@@ -665,11 +689,14 @@ func (s *Session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) 
 		srcUIDs.AddNum(imap.UID(m.UID))
 		dstUIDs.AddNum(imap.UID(cp.UID))
 	}
-	return &imap.CopyData{UIDValidity: src.UIDValidity, SourceUIDs: srcUIDs, DestUIDs: dstUIDs}, nil
+	return &imap.CopyData{UIDValidity: dst.UIDValidity, SourceUIDs: srcUIDs, DestUIDs: dstUIDs}, nil
 }
 
 func (s *Session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string) error {
 	if err := s.gate(); err != nil {
+		return err
+	}
+	if err := s.requireWritable(); err != nil {
 		return err
 	}
 	src, err := s.resolveSelected()
@@ -683,6 +710,9 @@ func (s *Session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 			ie.Code = imap.ResponseCodeTryCreate
 		}
 		return err
+	}
+	if src.ID == dst.ID {
+		return &imap.Error{Type: imap.StatusResponseTypeNo, Text: "cannot move messages to the selected mailbox"}
 	}
 	metas, err := s.selectedMessages()
 	if err != nil {
@@ -704,7 +734,7 @@ func (s *Session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 		movedSeqs = append(movedSeqs, i+1)
 		movedUIDs[m.UID] = true
 	}
-	if err := w.WriteCopyData(&imap.CopyData{UIDValidity: src.UIDValidity, SourceUIDs: srcUIDs, DestUIDs: dstUIDs}); err != nil {
+	if err := w.WriteCopyData(&imap.CopyData{UIDValidity: dst.UIDValidity, SourceUIDs: srcUIDs, DestUIDs: dstUIDs}); err != nil {
 		return err
 	}
 	// Original sequence numbers in descending order remain valid while messages are removed.

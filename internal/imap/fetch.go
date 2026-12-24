@@ -126,13 +126,9 @@ func matchSearch(meta mailbox.MessageMeta, content messagegen.Message, c *imap.S
 		}
 	}
 	if len(c.Body) > 0 || len(c.Text) > 0 {
-		full := make([]byte, content.Size())
-		_, _ = content.ReadAt(full, 0)
-		lower := strings.ToLower(string(full))
-		for _, term := range append(append([]string{}, c.Body...), c.Text...) {
-			if !strings.Contains(lower, strings.ToLower(term)) {
-				return false
-			}
+		terms := append(append([]string{}, c.Body...), c.Text...)
+		if !contentContainsAll(content, terms) {
+			return false
 		}
 	}
 	for _, sub := range c.Not {
@@ -147,6 +143,75 @@ func matchSearch(meta mailbox.MessageMeta, content messagegen.Message, c *imap.S
 		}
 	}
 	return true
+}
+
+func contentContainsAll(content messagegen.Message, terms []string) bool {
+	if len(terms) == 0 {
+		return true
+	}
+	lowers := make([][]byte, len(terms))
+	for i, t := range terms {
+		lowers[i] = []byte(strings.ToLower(t))
+	}
+	found := make([]bool, len(terms))
+	remaining := len(terms)
+	for i, term := range lowers {
+		if len(term) == 0 {
+			found[i] = true
+			remaining--
+		}
+	}
+	if remaining == 0 {
+		return true
+	}
+	maxLen := 1
+	for _, t := range lowers {
+		if len(t) > maxLen {
+			maxLen = len(t)
+		}
+	}
+	// Stream the message in bounded chunks, keeping only enough overlap to
+	// match terms spanning a chunk boundary.
+	buf := make([]byte, 32*1024)
+	var tail []byte
+	for off := int64(0); off < content.Size(); {
+		n, err := content.ReadAt(buf, off)
+		if n > 0 {
+			chunk := bytes.ToLower(buf[:n])
+			window := chunk
+			if len(tail) > 0 {
+				window = make([]byte, 0, len(tail)+len(chunk))
+				window = append(window, tail...)
+				window = append(window, chunk...)
+			}
+			for i := range lowers {
+				if found[i] {
+					continue
+				}
+				if bytes.Contains(window, lowers[i]) {
+					found[i] = true
+					remaining--
+					if remaining == 0 {
+						return true
+					}
+				}
+			}
+			keep := maxLen - 1
+			if keep > len(chunk) {
+				keep = len(chunk)
+			}
+			if keep > 0 {
+				tail = append(tail[:0], chunk[len(chunk)-keep:]...)
+			} else {
+				tail = nil
+			}
+			off += int64(n)
+		}
+		if err != nil {
+			break
+		}
+	}
+	return remaining == 0
 }
 
 func dateOnly(t time.Time) time.Time {
@@ -194,11 +259,11 @@ func (s *Session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 			})
 		}
 		if options.BodyStructure != nil {
-			fw.WriteBodyStructure(toIMAPBody(content.Structure()))
+			fw.WriteBodyStructure(toIMAPBody(content, content.Structure()))
 		}
 		markSeen := false
 		for _, section := range options.BodySection {
-			start, length, err := sectionSpan(content, section)
+			ra, start, length, err := sectionSpan(content, section)
 			if err != nil {
 				_ = fw.Close()
 				return err
@@ -211,7 +276,7 @@ func (s *Session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 			}
 			if length > 0 {
 				buf := make([]byte, 32*1024)
-				_, err = io.CopyBuffer(dst, io.NewSectionReader(content, start, length), buf)
+				_, err = io.CopyBuffer(dst, io.NewSectionReader(ra, start, length), buf)
 			}
 			closeErr := wc.Close()
 			if err != nil {
@@ -228,7 +293,7 @@ func (s *Session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 			return err
 		}
 		if markSeen && meta.Flags&mailbox.FlagSeen == 0 && !s.readOnly {
-			_, _ = s.user.SetFlags(s.selectedID, meta.UID, meta.Flags|mailbox.FlagSeen)
+			_, _ = s.user.AddFlags(s.selectedID, meta.UID, mailbox.FlagSeen)
 		}
 	}
 	return nil
@@ -242,7 +307,7 @@ func parseIMAPAddress(addr string) imap.Address {
 	return imap.Address{Mailbox: addr}
 }
 
-func toIMAPBody(p *messagegen.Part) imap.BodyStructure {
+func toIMAPBody(content messagegen.Message, p *messagegen.Part) imap.BodyStructure {
 	if p == nil {
 		return &imap.BodyStructureSinglePart{Type: "text", Subtype: "plain", Encoding: "7BIT", Size: 0, Extended: &imap.BodyStructureSinglePartExt{}}
 	}
@@ -253,7 +318,7 @@ func toIMAPBody(p *messagegen.Part) imap.BodyStructure {
 		}
 		var children []imap.BodyStructure
 		for _, c := range p.Children {
-			children = append(children, toIMAPBody(c))
+			children = append(children, toIMAPBody(content, c))
 		}
 		return &imap.BodyStructureMultiPart{Subtype: subtype, Children: children, Extended: &imap.BodyStructureMultiPartExt{}}
 	}
@@ -294,9 +359,34 @@ func toIMAPBody(p *messagegen.Part) imap.BodyStructure {
 		single.Extended.Disposition = &imap.BodyStructureDisposition{Value: disp, Params: dparams}
 	}
 	if strings.EqualFold(typ, "text") {
-		single.Text = &imap.BodyStructureText{NumLines: int64(bytes.Count([]byte{}, []byte("\n")))}
+		single.Text = &imap.BodyStructureText{NumLines: countPartLines(content, p)}
 	}
 	return single
+}
+
+func countPartLines(content messagegen.Message, p *messagegen.Part) int64 {
+	if content == nil || p == nil || p.BodyLen <= 0 {
+		return 0
+	}
+	buf := make([]byte, 32*1024)
+	var lines int64
+	var last byte
+	for off := int64(0); off < p.BodyLen; {
+		n, err := content.ReadAt(buf, p.BodyStart+off)
+		if n > 0 {
+			chunk := buf[:n]
+			lines += int64(bytes.Count(chunk, []byte{'\n'}))
+			last = chunk[len(chunk)-1]
+			off += int64(n)
+		}
+		if err != nil {
+			break
+		}
+	}
+	if last != '\n' {
+		lines++
+	}
+	return lines
 }
 
 func findPart(root *messagegen.Part, path []int) *messagegen.Part {
@@ -326,40 +416,42 @@ func findPart(root *messagegen.Part, path []int) *messagegen.Part {
 	return nil
 }
 
-func sectionSpan(content messagegen.Message, section *imap.FetchItemBodySection) (int64, int64, error) {
+func sectionSpan(content messagegen.Message, section *imap.FetchItemBodySection) (io.ReaderAt, int64, int64, error) {
 	root := content.Structure()
+	filtered := len(section.HeaderFields) > 0 || len(section.HeaderFieldsNot) > 0
 	if len(section.Part) == 0 {
 		switch section.Specifier {
 		case imap.PartSpecifierHeader, imap.PartSpecifierMIME:
 			raw := make([]byte, root.HeaderLen)
 			_, _ = content.ReadAt(raw, root.HeaderStart)
-			if len(section.HeaderFields) > 0 || len(section.HeaderFieldsNot) > 0 {
+			if filtered {
 				raw = filterHeaderFields(raw, section.HeaderFields, section.HeaderFieldsNot)
-				// For filtered headers we cannot use a contiguous section safely;
-				// store in a temporary buffer-backed message is overkill, so only
-				// support filters by returning a synthetic raw message span.
-				tmp := &sliceMessage{data: raw}
-				content = tmp
-				return 0, int64(len(raw)), nil
+				return bytes.NewReader(raw), 0, int64(len(raw)), nil
 			}
-			return root.HeaderStart, root.HeaderLen, nil
+			return content, root.HeaderStart, root.HeaderLen, nil
 		case imap.PartSpecifierText:
-			return root.BodyStart, root.BodyLen, nil
+			return content, root.BodyStart, root.BodyLen, nil
 		default:
-			return 0, content.Size(), nil
+			return content, 0, content.Size(), nil
 		}
 	}
 	part := findPart(root, section.Part)
 	if part == nil {
-		return 0, 0, nil
+		return bytes.NewReader(nil), 0, 0, nil
 	}
 	switch section.Specifier {
 	case imap.PartSpecifierHeader, imap.PartSpecifierMIME:
-		return part.HeaderStart, part.HeaderLen, nil
+		if filtered {
+			raw := make([]byte, part.HeaderLen)
+			_, _ = content.ReadAt(raw, part.HeaderStart)
+			raw = filterHeaderFields(raw, section.HeaderFields, section.HeaderFieldsNot)
+			return bytes.NewReader(raw), 0, int64(len(raw)), nil
+		}
+		return content, part.HeaderStart, part.HeaderLen, nil
 	case imap.PartSpecifierText, imap.PartSpecifierNone:
-		return part.BodyStart, part.BodyLen, nil
+		return content, part.BodyStart, part.BodyLen, nil
 	default:
-		return part.BodyStart, part.BodyLen, nil
+		return content, part.BodyStart, part.BodyLen, nil
 	}
 }
 
@@ -378,6 +470,8 @@ func applyPartial(start, length int64, partial *imap.SectionPartial) (int64, int
 	return start, length
 }
 
+// filterHeaderFields keeps matching header lines (or excludes fieldsNot),
+// preserving the terminating blank line when present.
 func filterHeaderFields(raw []byte, fields, fieldsNot []string) []byte {
 	matching := map[string]bool{}
 	for _, f := range fields {
@@ -409,27 +503,6 @@ func filterHeaderFields(raw []byte, fields, fieldsNot []string) []byte {
 	}
 	return out.Bytes()
 }
-
-// sliceMessage exposes a filtered header slice as a messagegen.Message.
-type sliceMessage struct{ data []byte }
-
-func (m *sliceMessage) Size() int64 { return int64(len(m.data)) }
-func (m *sliceMessage) ReadAt(p []byte, off int64) (int, error) {
-	if off >= int64(len(m.data)) {
-		return 0, io.EOF
-	}
-	n := copy(p, m.data[off:])
-	if n < len(p) {
-		return n, io.EOF
-	}
-	return n, nil
-}
-func (m *sliceMessage) Envelope() messagegen.Envelope { return messagegen.Envelope{} }
-func (m *sliceMessage) Structure() *messagegen.Part {
-	return &messagegen.Part{ContentType: "text/plain", BodyStart: 0, BodyLen: int64(len(m.data))}
-}
-func (m *sliceMessage) Attachments() []messagegen.Attachment { return nil }
-func (m *sliceMessage) Preview() string                      { return "" }
 
 var _ = base64.RawURLEncoding
 var _ = fmt.Sprintf

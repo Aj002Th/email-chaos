@@ -38,7 +38,7 @@ func (s *Server) opSyncFolderHierarchy(actionNode *xmlNode, user *mailbox.User) 
 		if !ok {
 			return itemResponseError("SyncFolderHierarchy", "ErrorInvalidSyncStateData", "invalid sync state")
 		}
-		entries, ok := user.Journal().Since(seq)
+		entries, snapshotSeq, ok := user.Journal().SinceSeq(seq)
 		if !ok {
 			return itemResponseError("SyncFolderHierarchy", "ErrorInvalidSyncStateData", "sync state expired")
 		}
@@ -61,15 +61,47 @@ func (s *Server) opSyncFolderHierarchy(actionNode *xmlNode, user *mailbox.User) 
 				changesXML.WriteString(fmt.Sprintf(`<t:%s>%s</t:%s>`, tag, folderXML(user, f), tag))
 			}
 		}
-		newSeq = user.Journal().CurrentSeq()
+		newSeq = snapshotSeq
 	} else {
+		baseSeq := user.Journal().CurrentSeq()
 		for _, f := range user.Folders() {
 			changesXML.WriteString(fmt.Sprintf(`<t:Create>%s</t:Create>`, folderXML(user, f)))
 		}
-		newSeq = user.Journal().CurrentSeq()
+		newSeq = baseSeq
 	}
 	return fmt.Sprintf(`<m:SyncFolderHierarchyResponse><m:ResponseMessages><m:SyncFolderHierarchyResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>%s</m:SyncState><m:Changes>%s</m:Changes></m:SyncFolderHierarchyResponseMessage></m:ResponseMessages></m:SyncFolderHierarchyResponse>`,
 		esc(encSync("h", newSeq)), changesXML.String())
+}
+
+func decInitialSync(s string) (uint64, int, bool) {
+	parts := strings.Split(s, ":")
+	if len(parts) != 3 || parts[0] != "p" {
+		return 0, 0, false
+	}
+	seq, err := strconv.ParseUint(parts[1], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	off, err := strconv.Atoi(parts[2])
+	if err != nil || off < 0 {
+		return 0, 0, false
+	}
+	return seq, off, true
+}
+
+func encInitialSync(seq uint64, offset int) string {
+	return fmt.Sprintf("p:%d:%d", seq, offset)
+}
+
+func initialFolderItems(user *mailbox.User, folderID string) []string {
+	var items []string
+	_ = user.Iterate(folderID, func(m mailbox.MessageMeta) bool {
+		if _, content, err := user.MessageByID(m.ID); err == nil {
+			items = append(items, itemXML(user, m, content, false, ""))
+		}
+		return true
+	})
+	return items
 }
 
 func (s *Server) opSyncFolderItems(actionNode *xmlNode, user *mailbox.User) string {
@@ -89,14 +121,14 @@ func (s *Server) opSyncFolderItems(actionNode *xmlNode, user *mailbox.User) stri
 		seq  uint64
 	}
 	var items []changeItem
-	var newSeq uint64
 	includesLast := true
-	if st := actionNode.find("SyncState"); st != nil && strings.TrimSpace(st.text()) != "" {
-		seq, ok := decSync(st.text(), "i")
-		if !ok {
-			return itemResponseError("SyncFolderItems", "ErrorInvalidSyncStateData", "invalid sync state")
-		}
-		entries, ok := user.Journal().Since(seq)
+	stateToken := ""
+	syncState := ""
+	if st := actionNode.find("SyncState"); st != nil {
+		syncState = strings.TrimSpace(st.text())
+	}
+	if seq, ok := decSync(syncState, "i"); ok {
+		entries, snapshotSeq, ok := user.Journal().SinceSeq(seq)
 		if !ok {
 			return itemResponseError("SyncFolderItems", "ErrorInvalidSyncStateData", "sync state expired")
 		}
@@ -128,7 +160,11 @@ func (s *Server) opSyncFolderItems(actionNode *xmlNode, user *mailbox.User) stri
 				items = append(items, changeItem{"delete", fmt.Sprintf(`<t:ItemId Id="%s" ChangeKey="%d"/>`, esc(id), e.Version), e.Seq})
 			case changes.MailMoved:
 				if e.OldFolderID == folder.ID {
-					id := encItemID(e.OldFolderID, mailbox.MessageID(e.MessageID))
+					oldID := e.OldMessageID
+					if oldID == 0 {
+						oldID = e.MessageID
+					}
+					id := encItemID(e.OldFolderID, mailbox.MessageID(oldID))
 					items = append(items, changeItem{"delete", fmt.Sprintf(`<t:ItemId Id="%s" ChangeKey="%d"/>`, esc(id), e.Version), e.Seq})
 				}
 				if e.FolderID == folder.ID {
@@ -139,25 +175,45 @@ func (s *Server) opSyncFolderItems(actionNode *xmlNode, user *mailbox.User) stri
 				}
 			}
 		}
-		newSeq = user.Journal().CurrentSeq()
+		stateToken = encSync("i", snapshotSeq)
 		if maxChanges > 0 && len(items) > maxChanges {
 			items = items[:maxChanges]
-			newSeq = items[len(items)-1].seq
+			stateToken = encSync("i", items[len(items)-1].seq)
 			includesLast = false
 		}
-	} else {
-		_ = user.Iterate(folder.ID, func(m mailbox.MessageMeta) bool {
-			_, content, err := user.MessageByID(m.ID)
-			if err == nil {
-				items = append(items, changeItem{"create", itemXML(user, m, content, false, ""), 0})
-			}
-			return true
-		})
-		newSeq = user.Journal().CurrentSeq()
-		if maxChanges > 0 && len(items) > maxChanges {
-			items = items[:maxChanges]
-			// For initial sync, keep the same state when truncated.
+	} else if baseSeq, offset, ok := decInitialSync(syncState); ok {
+		initial := initialFolderItems(user, folder.ID)
+		if offset > len(initial) {
+			offset = len(initial)
+		}
+		end := len(initial)
+		if maxChanges > 0 && offset+maxChanges < end {
+			end = offset + maxChanges
+		}
+		for _, x := range initial[offset:end] {
+			items = append(items, changeItem{"create", x, 0})
+		}
+		if end < len(initial) {
 			includesLast = false
+			stateToken = encInitialSync(baseSeq, end)
+		} else {
+			stateToken = encSync("i", baseSeq)
+		}
+	} else if syncState != "" {
+		return itemResponseError("SyncFolderItems", "ErrorInvalidSyncStateData", "invalid sync state")
+	} else {
+		baseSeq := user.Journal().CurrentSeq()
+		initial := initialFolderItems(user, folder.ID)
+		end := len(initial)
+		if maxChanges > 0 && maxChanges < end {
+			end = maxChanges
+			includesLast = false
+			stateToken = encInitialSync(baseSeq, end)
+		} else {
+			stateToken = encSync("i", baseSeq)
+		}
+		for _, x := range initial[:end] {
+			items = append(items, changeItem{"create", x, 0})
 		}
 	}
 	var body strings.Builder
@@ -172,25 +228,35 @@ func (s *Server) opSyncFolderItems(actionNode *xmlNode, user *mailbox.User) stri
 		}
 	}
 	return fmt.Sprintf(`<m:SyncFolderItemsResponse><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>%s</m:SyncState><m:IncludesLastItemInRange>%t</m:IncludesLastItemInRange><m:Changes>%s</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>`,
-		esc(encSync("i", newSeq)), includesLast, body.String())
+		esc(stateToken), includesLast, body.String())
 }
 
 func (s *Server) opSubscribe(actionNode *xmlNode, user *mailbox.User, email string) string {
 	id := randomID()
+	now := time.Now()
 	s.mu.Lock()
-	s.subs[id] = &subscription{id: id, email: email}
+	for key, sub := range s.subs {
+		if now.After(sub.expires) {
+			delete(s.subs, key)
+		}
+	}
+	s.subs[id] = &subscription{id: id, email: email, expires: now.Add(5 * time.Minute)}
 	s.mu.Unlock()
 	return fmt.Sprintf(`<m:SubscribeResponse><m:ResponseMessages><m:SubscribeResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SubscriptionId>%s</m:SubscriptionId></m:SubscribeResponseMessage></m:ResponseMessages></m:SubscribeResponse>`, esc(id))
 }
 
-func (s *Server) opUnsubscribe(actionNode *xmlNode) string {
+func (s *Server) opUnsubscribe(actionNode *xmlNode, email string) string {
 	id := actionNode.find("SubscriptionId")
 	subID := ""
 	if id != nil {
 		subID = id.text()
 	}
+	now := time.Now()
 	s.mu.Lock()
-	_, ok := s.subs[subID]
+	sub, ok := s.subs[subID]
+	if ok && (now.After(sub.expires) || sub.email != email) {
+		ok = false
+	}
 	if ok {
 		delete(s.subs, subID)
 	}
@@ -201,14 +267,18 @@ func (s *Server) opUnsubscribe(actionNode *xmlNode) string {
 	return `<m:UnsubscribeResponse><m:ResponseMessages><m:UnsubscribeResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode></m:UnsubscribeResponseMessage></m:ResponseMessages></m:UnsubscribeResponse>`
 }
 
-func (s *Server) opGetEvents(w http.ResponseWriter, r *http.Request, actionNode *xmlNode, user *mailbox.User, cfg config.Config) {
+func (s *Server) opGetEvents(w http.ResponseWriter, r *http.Request, actionNode *xmlNode, user *mailbox.User, email string, cfg config.Config) {
 	subNode := actionNode.find("SubscriptionId")
 	subID := ""
 	if subNode != nil {
 		subID = subNode.text()
 	}
+	now := time.Now()
 	s.mu.Lock()
 	sub := s.subs[subID]
+	if sub != nil && (now.After(sub.expires) || sub.email != email) {
+		sub = nil
+	}
 	s.mu.Unlock()
 	if sub == nil {
 		s.writeSOAP(w, r, false, http.StatusOK, soapEnvelope(false, cfg.Protocols.EWS.ExchangeVersion, itemResponseError("GetEvents", "ErrorInvalidSubscription", "subscription not found")))
@@ -222,7 +292,7 @@ func (s *Server) opGetEvents(w http.ResponseWriter, r *http.Request, actionNode 
 	}
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	prefix := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="%s" xmlns:m="%s" xmlns:t="%s"><s:Body><m:GetEventsResponse>`, nsSoap11, nsMsgs, nsTypes)
+	prefix := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="%s" xmlns:m="%s" xmlns:t="%s"><s:Body><m:GetEventsResponse><m:ResponseMessages><m:GetEventsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>`, nsSoap11, nsMsgs, nsTypes)
 	_, _ = w.Write([]byte(prefix))
 	if fl, ok := w.(http.Flusher); ok {
 		fl.Flush()
@@ -241,7 +311,7 @@ func (s *Server) opGetEvents(w http.ResponseWriter, r *http.Request, actionNode 
 			return
 		case <-deadline.C:
 			s.removeSub(subID)
-			_, _ = w.Write([]byte(`</m:GetEventsResponse></s:Body></s:Envelope>`))
+			_, _ = w.Write([]byte(`</m:GetEventsResponseMessage></m:ResponseMessages></m:GetEventsResponse></s:Body></s:Envelope>`))
 			return
 		case <-heartbeat.C:
 			if _, err := w.Write([]byte(`<!-- heartbeat -->`)); err != nil {
@@ -317,6 +387,16 @@ func (s *Server) opFolderWrite(action string, actionNode *xmlNode, user *mailbox
 	}
 }
 
+func validHeaderValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\r' || c == '\n' || c == 0 || c == 0x7f || (c < 0x20 && c != '\t') {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) opItemWrite(action string, actionNode *xmlNode, user *mailbox.User) string {
 	switch action {
 	case "CreateItem":
@@ -339,6 +419,9 @@ func (s *Server) opItemWrite(action string, actionNode *xmlNode, user *mailbox.U
 			if e := n.find("EmailAddress"); e != nil {
 				from = e.text()
 			}
+		}
+		if !validHeaderValue(subject) || !validHeaderValue(to) || !validHeaderValue(from) {
+			return itemResponseError(action, "ErrorInvalidRequest", "invalid header value")
 		}
 		body := ""
 		if n := msg.find("Body"); n != nil {
@@ -390,14 +473,12 @@ func (s *Server) opItemWrite(action string, actionNode *xmlNode, user *mailbox.U
 		if err != nil {
 			return itemResponseError(action, "ErrorItemNotFound", "item not found")
 		}
-		flags := meta.Flags
 		if n := actionNode.find("IsRead"); n != nil {
 			if strings.EqualFold(n.text(), "true") {
-				flags |= mailbox.FlagSeen
+				meta, err = user.AddFlags(meta.FolderID, meta.UID, mailbox.FlagSeen)
 			} else {
-				flags &^= mailbox.FlagSeen
+				meta, err = user.ClearFlags(meta.FolderID, meta.UID, mailbox.FlagSeen)
 			}
-			meta, err = user.SetFlags(meta.FolderID, meta.UID, flags)
 			if err != nil {
 				return itemResponseError(action, "ErrorInvalidOperation", err.Error())
 			}
@@ -412,14 +493,20 @@ func (s *Server) opItemWrite(action string, actionNode *xmlNode, user *mailbox.U
 		if err != nil {
 			return itemResponseError(action, "ErrorFolderNotFound", "destination folder not found")
 		}
-		var items strings.Builder
-		for _, item := range actionNode.findAll("ItemId") {
+		itemNodes := actionNode.findAll("ItemId")
+		if len(itemNodes) == 0 {
+			return itemResponseError(action, "ErrorInvalidRequest", "missing ItemIds")
+		}
+		var messages strings.Builder
+		for _, item := range itemNodes {
 			_, id, err := decItemID(item.Attr["Id"])
 			if err != nil {
+				messages.WriteString(fmt.Sprintf(`<m:%sResponseMessage ResponseClass="Error"><m:MessageText>invalid item id</m:MessageText><m:ResponseCode>ErrorInvalidRequest</m:ResponseCode></m:%sResponseMessage>`, action, action))
 				continue
 			}
 			meta, content, err := user.MessageByID(id)
 			if err != nil {
+				messages.WriteString(fmt.Sprintf(`<m:%sResponseMessage ResponseClass="Error"><m:MessageText>item not found</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode></m:%sResponseMessage>`, action, action))
 				continue
 			}
 			var newMeta mailbox.MessageMeta
@@ -428,11 +515,13 @@ func (s *Server) opItemWrite(action string, actionNode *xmlNode, user *mailbox.U
 			} else {
 				newMeta, err = user.CopyMessage(meta.FolderID, meta.UID, dest.ID)
 			}
-			if err == nil {
-				items.WriteString(itemXML(user, newMeta, content, false, ""))
+			if err != nil {
+				messages.WriteString(fmt.Sprintf(`<m:%sResponseMessage ResponseClass="Error"><m:MessageText>%s</m:MessageText><m:ResponseCode>ErrorInvalidOperation</m:ResponseCode></m:%sResponseMessage>`, action, esc(err.Error()), action))
+				continue
 			}
+			messages.WriteString(fmt.Sprintf(`<m:%sResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>%s</m:Items></m:%sResponseMessage>`, action, itemXML(user, newMeta, content, false, ""), action))
 		}
-		return fmt.Sprintf(`<m:%sResponse><m:ResponseMessages><m:%sResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>%s</m:Items></m:%sResponseMessage></m:ResponseMessages></m:%sResponse>`, action, action, items.String(), action, action)
+		return fmt.Sprintf(`<m:%sResponse><m:ResponseMessages>%s</m:ResponseMessages></m:%sResponse>`, action, messages.String(), action)
 	default: // DeleteItem
 		deleteType := actionNode.Attr["DeleteType"]
 		if deleteType == "" {
@@ -441,22 +530,36 @@ func (s *Server) opItemWrite(action string, actionNode *xmlNode, user *mailbox.U
 		if n := actionNode.find("DeleteType"); n != nil {
 			deleteType = n.text()
 		}
-		for _, item := range actionNode.findAll("ItemId") {
+		itemNodes := actionNode.findAll("ItemId")
+		if len(itemNodes) == 0 {
+			return itemResponseError(action, "ErrorInvalidRequest", "missing ItemIds")
+		}
+		var messages strings.Builder
+		for _, item := range itemNodes {
 			_, id, err := decItemID(item.Attr["Id"])
 			if err != nil {
+				messages.WriteString(`<m:DeleteItemResponseMessage ResponseClass="Error"><m:MessageText>invalid item id</m:MessageText><m:ResponseCode>ErrorInvalidRequest</m:ResponseCode></m:DeleteItemResponseMessage>`)
 				continue
 			}
 			meta, _, err := user.MessageByID(id)
 			if err != nil {
+				messages.WriteString(`<m:DeleteItemResponseMessage ResponseClass="Error"><m:MessageText>item not found</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode></m:DeleteItemResponseMessage>`)
 				continue
 			}
 			if strings.EqualFold(deleteType, "HardDelete") {
-				_ = user.DeleteMessage(meta.FolderID, meta.UID)
+				err = user.DeleteMessage(meta.FolderID, meta.UID)
 			} else if trash, ok := user.StandardFolder(mailbox.FolderTrash); ok {
-				_, _ = user.MoveMessage(meta.FolderID, meta.UID, trash.ID)
+				_, err = user.MoveMessage(meta.FolderID, meta.UID, trash.ID)
+			} else {
+				err = mailbox.ErrFolderNotFound
 			}
+			if err != nil {
+				messages.WriteString(fmt.Sprintf(`<m:DeleteItemResponseMessage ResponseClass="Error"><m:MessageText>%s</m:MessageText><m:ResponseCode>ErrorInvalidOperation</m:ResponseCode></m:DeleteItemResponseMessage>`, esc(err.Error())))
+				continue
+			}
+			messages.WriteString(`<m:DeleteItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode></m:DeleteItemResponseMessage>`)
 		}
-		return `<m:DeleteItemResponse><m:ResponseMessages><m:DeleteItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode></m:DeleteItemResponseMessage></m:ResponseMessages></m:DeleteItemResponse>`
+		return `<m:DeleteItemResponse><m:ResponseMessages>` + messages.String() + `</m:ResponseMessages></m:DeleteItemResponse>`
 	}
 }
 

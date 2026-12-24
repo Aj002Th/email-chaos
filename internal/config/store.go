@@ -25,6 +25,7 @@ type Store struct {
 	mu       sync.Mutex
 	lastHash [sha256.Size]byte
 	hasHash  bool
+	hooks    []func(Config)
 }
 
 // NewStore loads path and returns a store for the current and reloaded config.
@@ -62,14 +63,15 @@ func (s *Store) ProfileFor(domain string) Profile {
 // Startup-fixed fields keep their original values and log a warning.
 func (s *Store) Reload() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	data, err := os.ReadFile(s.path)
 	if err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("read config: %w", err)
 	}
 	sum := sha256.Sum256(data)
 	if s.hasHash && sum == s.lastHash {
+		s.mu.Unlock()
 		return nil
 	}
 	s.lastHash = sum
@@ -77,12 +79,28 @@ func (s *Store) Reload() error {
 
 	next, err := LoadBytes(data)
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	old := s.Current()
 	preserveStartupFixed(&old, &next, s.logger)
 	s.current.Store(&next)
+	hooks := append([]func(Config){}, s.hooks...)
+	s.mu.Unlock()
+	for _, fn := range hooks {
+		fn(next)
+	}
 	return nil
+}
+
+// OnReload registers a callback invoked after each successful configuration reload.
+func (s *Store) OnReload(fn func(Config)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.hooks = append(s.hooks, fn)
+	s.mu.Unlock()
 }
 
 // Watch polls the config file until ctx is canceled.
